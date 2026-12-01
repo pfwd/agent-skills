@@ -27,6 +27,8 @@ gh stack submit                 # push every branch and open/update the PRs
 gh stack link 12 13 14          # or: link existing PRs/branches into a stack, bottom to top
 ```
 
+**Stacking onto a branch other than the default** (PRs go into `develop`, but the repo's default is `main`): pass `--base develop` to `gh stack link` (check `gh stack init --help` for the equivalent). Without it the bottom PR is retargeted at the default branch, and GitHub won't change a stacked PR's base. To recover: `gh stack unstack <stack number>`, set the bottom PR's base back (`gh pr edit <n> --base develop`), then link again with `--base`.
+
 With plain git: create each branch from the one below, and open each PR with `--base <branch below>`.
 
 ### Change a lower PR
