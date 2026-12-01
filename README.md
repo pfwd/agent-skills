@@ -14,6 +14,10 @@ Generic skills for AI coding agents, for PHP and React projects. Each skill is a
 | [plan-ticket](skills/plan-ticket/SKILL.md) | Turns an idea or bug into a ticket ready to build and test, with Gherkin acceptance criteria. Starts from grill-me when decisions are open; runs threat-model and privacy-review when needed. |
 | [threat-model](skills/threat-model/SKILL.md) | Before building: assets, actors, entry points and STRIDE threats, turned into controls and negative acceptance scenarios. |
 | [privacy-review](skills/privacy-review/SKILL.md) | For personal or health data: purpose, lawful basis, minimisation, access, retention, rights, processors, and whether a DPIA is needed. |
+| [dependency-check](skills/dependency-check/SKILL.md) | Audits Composer and npm packages, container images and CI actions for vulnerabilities, outdated or abandoned packages, licences and pinning, and ranks what to do. |
+| [dependency-upgrade](skills/dependency-upgrade/SKILL.md) | Upgrades packages or a framework one verified step at a time: changelogs, deprecations first, recipes, runtime version floors. |
+| [docs-drift-check](skills/docs-drift-check/SKILL.md) | Checks every concrete claim in READMEs, docs, ADRs and agent skills against the code, then fixes or flags what's stale. |
+| [tech-debt-triage](skills/tech-debt-triage/SKILL.md) | Gathers TODOs, baselines, skipped tests, deprecations and follow-ups, ranks them by risk and cost, and proposes fix, file or accept. |
 
 ## Using them in a project
 
