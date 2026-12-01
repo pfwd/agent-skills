@@ -47,6 +47,7 @@ After each round, check whether the answers opened new questions; they often do.
 
 Once the tree is clear, ask the user which record fits the size of the work:
 
+- **A ticket (or a stack of tickets):** use **plan-ticket**, which takes this session's decisions as its starting point. For work that's ready to build.
 - **A planning doc:** decisions, ordered chunks of work, and acceptance criteria written as Gherkin scenarios (Given/When/Then) that can become real tests. For work spanning several sessions or components.
 - **An Architecture Decision Record**, if the project keeps them and the outcome is an architectural decision.
 - **A lighter note:** a memory entry, or just a summary in the conversation.
@@ -60,6 +61,8 @@ Write the chosen record before considering the job done:
 - **Planning doc:** follow the project's existing format and location. Write acceptance criteria as real scenarios, not prose bullets.
 - **ADR:** follow the project's template and numbering; add it to the index.
 - **Inline summary:** a short recap is enough.
+
+For a ticket, hand over to **plan-ticket** with the decisions made here; it runs **threat-model** and **privacy-review** where the work needs them. For an architectural decision, see **record-adr**.
 
 Whatever the format, **also update the project's decision log, if it has one**: the topic, date, status (shipped, grilled and scoped, deferred), a link to the record, and notes on dependencies and what's still open. Add any new questions the session raised but left for later as their own "raised, not yet grilled" entries.
 

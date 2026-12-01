@@ -4,9 +4,20 @@ Generic skills for AI coding agents, for PHP and React projects. Each skill is a
 
 | Skill | What it does |
 |---|---|
-| [grill-me](skills/grill-me/SKILL.md) | Works through the open decisions of a new feature or change of direction, in rounds of focused questions, before any plan or code is written. |
+| [grill-me](skills/grill-me/SKILL.md) | Works through the open decisions of a new feature or change of direction, in rounds of focused questions, before any plan or code is written. Hands over to plan-ticket. |
 | [independent-review](skills/independent-review/SKILL.md) | Reviews a pull request, stack or branch with a fresh agent that sees only the diff, the repo and the issue's acceptance criteria, then verifies and triages every finding. |
 | [security-audit](skills/security-audit/SKILL.md) | A whole-feature or whole-project security audit of a PHP (Symfony, Laravel, WordPress) or React codebase, written up as a local markdown report. |
+| [testing](skills/testing/SKILL.md) | Decides what to test at which level, turns acceptance criteria into PHPUnit, React and Playwright tests, and proves each test can fail. |
+| [verify-change](skills/verify-change/SKILL.md) | Checks a change really works before calling it done, and reports honestly what was and wasn't verified. |
+| [stacks-and-worktrees](skills/stacks-and-worktrees/SKILL.md) | Splits a large change into stacked PRs, keeps the stack rebased, merges it bottom up, and uses git worktrees for parallel work. |
+| [record-adr](skills/record-adr/SKILL.md) | Records an architectural decision as an ADR in the project's own format, and supersedes old ones when a decision changes. |
+| [plan-ticket](skills/plan-ticket/SKILL.md) | Turns an idea or bug into a ticket ready to build and test, with Gherkin acceptance criteria. Starts from grill-me when decisions are open; runs threat-model and privacy-review when needed. |
+| [threat-model](skills/threat-model/SKILL.md) | Before building: assets, actors, entry points and STRIDE threats, turned into controls and negative acceptance scenarios. |
+| [privacy-review](skills/privacy-review/SKILL.md) | For personal or health data: purpose, lawful basis, minimisation, access, retention, rights, processors, and whether a DPIA is needed. |
+| [dependency-check](skills/dependency-check/SKILL.md) | Audits Composer and npm packages, container images and CI actions for vulnerabilities, outdated or abandoned packages, licences and pinning, and ranks what to do. |
+| [dependency-upgrade](skills/dependency-upgrade/SKILL.md) | Upgrades packages or a framework one verified step at a time: changelogs, deprecations first, recipes, runtime version floors. |
+| [docs-drift-check](skills/docs-drift-check/SKILL.md) | Checks every concrete claim in READMEs, docs, ADRs and agent skills against the code, then fixes or flags what's stale. |
+| [tech-debt-triage](skills/tech-debt-triage/SKILL.md) | Gathers TODOs, baselines, skipped tests, deprecations and follow-ups, ranks them by risk and cost, and proposes fix, file or accept. |
 
 ## Using them in a project
 
