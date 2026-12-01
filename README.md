@@ -7,6 +7,10 @@ Generic skills for AI coding agents, for PHP and React projects. Each skill is a
 | [grill-me](skills/grill-me/SKILL.md) | Works through the open decisions of a new feature or change of direction, in rounds of focused questions, before any plan or code is written. |
 | [independent-review](skills/independent-review/SKILL.md) | Reviews a pull request, stack or branch with a fresh agent that sees only the diff, the repo and the issue's acceptance criteria, then verifies and triages every finding. |
 | [security-audit](skills/security-audit/SKILL.md) | A whole-feature or whole-project security audit of a PHP (Symfony, Laravel, WordPress) or React codebase, written up as a local markdown report. |
+| [testing](skills/testing/SKILL.md) | Decides what to test at which level, turns acceptance criteria into PHPUnit, React and Playwright tests, and proves each test can fail. |
+| [verify-change](skills/verify-change/SKILL.md) | Checks a change really works before calling it done, and reports honestly what was and wasn't verified. |
+| [stacks-and-worktrees](skills/stacks-and-worktrees/SKILL.md) | Splits a large change into stacked PRs, keeps the stack rebased, merges it bottom up, and uses git worktrees for parallel work. |
+| [record-adr](skills/record-adr/SKILL.md) | Records an architectural decision as an ADR in the project's own format, and supersedes old ones when a decision changes. |
 
 ## Using them in a project
 
