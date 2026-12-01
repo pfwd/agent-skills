@@ -1,0 +1,53 @@
+# agent-skills
+
+Generic skills for AI coding agents, for PHP and React projects. Each skill is a folder with a `SKILL.md` (YAML front matter with `name` and `description`, then the instructions), in the agent-neutral `skills/<name>/SKILL.md` layout.
+
+| Skill | What it does |
+|---|---|
+| [grill-me](skills/grill-me/SKILL.md) | Works through the open decisions of a new feature or change of direction, in rounds of focused questions, before any plan or code is written. |
+| [independent-review](skills/independent-review/SKILL.md) | Reviews a pull request, stack or branch with a fresh agent that sees only the diff, the repo and the issue's acceptance criteria, then verifies and triages every finding. |
+| [security-audit](skills/security-audit/SKILL.md) | A whole-feature or whole-project security audit of a PHP (Symfony, Laravel, WordPress) or React codebase, written up as a local markdown report. |
+
+## Using them in a project
+
+The skills are meant to be pinned, not tracked live, so a change here can't silently change how a project's agents work.
+
+1. Add this repo as a submodule at `.agents/shared`:
+
+   ```sh
+   git submodule add https://github.com/pfwd/agent-skills.git .agents/shared
+   ```
+
+2. Put the project's own skills in `.agents/skills/<name>/SKILL.md`, and each submodule's own skills in its `.agents/skills/`.
+
+3. Link them all into `.claude/skills` (for Claude Code) at the start of every session, with a `SessionStart` hook in `.claude/settings.json`:
+
+   ```json
+   {
+     "hooks": {
+       "SessionStart": [
+         { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PROJECT_DIR:-.}/.agents/shared/scripts/link-claude-skills.sh\"" } ] }
+       ]
+     }
+   }
+   ```
+
+   Add `/.claude/skills/` to `.gitignore`: it only holds the generated links.
+
+[scripts/link-claude-skills.sh](scripts/link-claude-skills.sh) links, in order of precedence (lowest first):
+
+- `.agents/shared/skills/<name>` as `<name>`;
+- `.agents/skills/<name>` as `<name>`, replacing a shared skill of the same name, with a warning;
+- `<submodule>/.agents/skills/<name>` as `<submodule>-<name>`, unless the name already starts with `<submodule>-`.
+
+It removes links whose source has gone, never touches a real folder in `.claude/skills`, and prints nothing unless something needs attention (a `SessionStart` hook's output is shown to the agent).
+
+To take a newer version of the skills: `git -C .agents/shared pull origin main`, then commit the submodule bump.
+
+## Project conventions
+
+The skills are deliberately generic. Where a project has its own conventions (how issues and branches are named, which repos may be touched, how tests run, where decisions are recorded), the skills tell the agent to read them from the project's `CLAUDE.md`, `AGENTS.md`, `.claude/rules/` and README, rather than baking them in here.
+
+## Licence
+
+[MIT](LICENSE)
