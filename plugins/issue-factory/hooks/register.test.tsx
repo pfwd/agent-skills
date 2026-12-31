@@ -78,20 +78,42 @@ const ISSUE = {
   },
 }
 
+type HostOptions = {
+  /** The token lacks the project scope: a query asking for the board fails. */
+  noProjectScope?: boolean
+  /** Holds the fetch of this issue number until the test's clock moves on. */
+  slowIssue?: { number: number; sleep: (ms: number) => Promise<void>; isStarted?: boolean }
+}
+
 /** Stands in for `gh` and `git` on the host. */
-function fakeHost(on: On) {
+function fakeHost(on: On, host: HostOptions = {}) {
   on('session.cwd', () => ({ value: '/work' }))
   on('command.register', () => ({ value: { command: 'factory' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const argv = e.argv.join(' ')
     const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (argv.startsWith('bash -c')) return ok('worktrees/w2\t42-csv-export\n')
-    if (argv.includes('rev-parse --abbrev-ref')) return ok('develop\n')
+    if (argv.includes('rev-parse --abbrev-ref')) return ok(argv.includes('/work/wt') ? '42-csv-export\n' : 'develop\n')
     if (argv.includes('remote get-url')) return ok('git@github.com:o/app.git\n')
-    if (argv.includes('issue(number')) return ok(JSON.stringify(ISSUE))
+    if (argv.includes('issue(number')) {
+      const n = Number(argv.match(/ n=(\d+)/)?.[1])
+      if (host.slowIssue?.number === n) {
+        host.slowIssue.isStarted = true
+        await host.slowIssue.sleep(1_000)
+      }
+      if (host.noProjectScope && argv.includes('projectItems')) {
+        return ok(JSON.stringify({ data: null, errors: [{ message: 'Your token has not been granted the required scopes' }] }))
+      }
+      // Answer only what the query asks for, as GitHub does.
+      const { projectItems, ...rest } = ISSUE.data.repository.issue
+      const items = { nodes: projectItems.nodes.map(({ extra, ...item }) => (argv.includes('extra:') ? { ...item, extra } : item)) }
+      const issue = { ...rest, ...(argv.includes('projectItems') ? { projectItems: items } : {}), title: n === 42 ? 'Add CSV export' : `Issue ${n}` }
+
+      return ok(JSON.stringify({ data: { repository: { ...ISSUE.data.repository, issue } } }))
+    }
     if (argv.startsWith('gh api graphql')) {
       return ok(JSON.stringify({ data: { d0: { issueOrPullRequest: { __typename: 'Issue', number: 40, title: 'Report table', state: 'OPEN' } }, stack: { above: { nodes: [] } } } }))
     }
@@ -99,6 +121,8 @@ function fakeHost(on: On) {
     return { value: { exitCode: 1, stdout: '', stderr: 'unexpected', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 }
+
+const SESSION = { cwd: '/work', surface: 'desktop', isInteractive: true } as const
 
 test('refs, dependencies and questions are read from the issue', () => {
   expect(parseRef('https://github.com/o/app/pull/51')).toEqual({ repo: 'o/app', number: 51, isPr: true })
@@ -170,4 +194,76 @@ test('the board shows the extra field it is set to', { options: OPTIONS }, async
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /iteration: Iteration 2/ }))?.text).toContain('board: In Progress')
   await ui.unmount()
+})
+
+test('switching issue during a fetch shows the new issue, not the old one', async ($, on) => {
+  const clock = mock.clock(on)
+  const slow: NonNullable<HostOptions['slowIssue']> = { number: 41, sleep: ms => clock.sleep(ms) }
+  fakeHost(on, { slowIssue: slow })
+  mock.store(on)
+  await $.session.start(SESSION)
+  const first = $.command.run({ ...RUN, command: 'factory', args: 'o/app#41' })
+  // Switch only once the fetch of #41 is under way.
+  for (let i = 0; i < 50 && !slow.isStarted; i++) await clock.settle()
+  expect(slow.isStarted).toBe(true)
+  const second = $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await clock.advance(2_000)
+  await Promise.all([first, second])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  expect(await ui.find({ type: 'Text', text: /Issue 41/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a token without the project scope still loads the issue, without the board', async ($, on) => {
+  fakeHost(on, { noProjectScope: true })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  expect(await ui.find({ type: 'Text', text: /board:/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a cd into a feature-branch checkout follows its issue', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  const clock = mock.clock(on)
+  on('tool.call', () => ({ result: {} }))
+  await $.session.start(SESSION)
+  await $.tool.call({ tool: 'Bash', command: 'cd /work/wt && make test' })
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  await ui.unmount()
+})
+
+test('a reviewer subagent records its review when it reports, not when it starts', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  mock.clock(on)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'r1' }))
+  on('agent.spawn', { prompt: /fix/ }, () => ({ model: 'm', agentId: 'f1' }))
+  on('agent.report', () => ({ text: 'done' }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const review = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    const text = (await ui.find({ type: 'Text', text: /Independent review/ }))?.text
+    await ui.unmount()
+
+    return text
+  }
+
+  // A subagent that is no reviewer, though its prompt names the head, records nothing.
+  await $.agent.spawn({ tool_use_id: 't1', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' } as const, parentModel: 'm', background: true, fork: false, prompt: 'Address the review findings on abcdef1 and fix them' })
+  await $.agent.report({ agentId: 'f1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '' })
+  expect(await review()).not.toContain('covers')
+
+  await $.agent.spawn({ tool_use_id: 't1', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' } as const, parentModel: 'm', background: true, fork: false, prompt: 'You are reviewing a code change you have never seen before. Diff range: a...b (head commit abcdef1)' })
+  expect(await review()).not.toContain('covers')
+  await $.agent.report({ agentId: 'r1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '' })
+  expect(await review()).toContain('covers abcdef1')
 })

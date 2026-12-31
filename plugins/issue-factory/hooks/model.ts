@@ -91,7 +91,7 @@ export function issueFromBranch(branch: string): number | undefined {
 /** Directories a command works in: `git -C x`, `cd x`, `pushd x`, and paths matching the worktree glob. */
 export function dirsIn(text: string, worktrees?: RegExp): string[] {
   const found = new Set<string>()
-  for (const m of text.matchAll(/(?:git\s+-C|cd|pushd)\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+  for (const m of text.matchAll(/(?:\bgit\s+-C|(?:^|[\s;&|(])(?:cd|pushd))\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
     found.add(m[1]!.replace(/^["']|["']$/g, ''))
   }
   if (worktrees) for (const m of text.matchAll(worktrees)) found.add(m[1]!)

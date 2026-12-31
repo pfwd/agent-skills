@@ -23,7 +23,8 @@ const REF = 'number title state repository { nameWithOwner }'
 const single = (alias: string, field: string) =>
   `${alias}: fieldValueByName(name: ${JSON.stringify(field)}) { ... on ProjectV2ItemFieldSingleSelectValue { name } }`
 
-const issueQuery = (cfg: Config) => `
+// The board needs the token's project scope: without it the query is sent again without the board.
+const issueQuery = (cfg: Config, withBoard: boolean) => `
 query($o: String!, $r: String!, $n: Int!, $b: String!, $hasB: Boolean!) {
   repository(owner: $o, name: $r) {
     issue(number: $n) {
@@ -34,9 +35,9 @@ query($o: String!, $r: String!, $n: Int!, $b: String!, $hasB: Boolean!) {
       subIssues(first: 40) { nodes { ${REF} } }
       blockedBy(first: 20) { nodes { ${REF} } }
       blocking(first: 20) { nodes { ${REF} } }
-      projectItems(first: 5) { nodes { project { title }
+      ${withBoard ? `projectItems(first: 5) { nodes { project { title }
         ${single('status', cfg.statusField)}
-        ${cfg.extraField ? single('extra', cfg.extraField) : ''} } }
+        ${cfg.extraField ? single('extra', cfg.extraField) : ''} } }` : ''}
       closedByPullRequestsReferences(first: 5, includeClosedPrs: true) { nodes { ...P } }
     }
     byBranch: pullRequests(headRefName: $b, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) @include(if: $hasB) { nodes { ...P } }
@@ -154,7 +155,13 @@ async function worktreeHolding(run: Run, cwd: string, glob: string, branch: stri
 
 export async function fetchSnapshot(run: Run, target: Target, cwd: string, cfg: Config, reviewedSha?: string): Promise<Snapshot> {
   const [o = '', r = ''] = target.repo.split('/')
-  const res = await graphql(run, issueQuery(cfg), { o, r, n: target.number, b: target.branch ?? '', hasB: !!target.branch })
+  const vars = { o, r, n: target.number, b: target.branch ?? '', hasB: !!target.branch }
+  let res = await graphql(run, issueQuery(cfg, true), vars).catch(() => undefined)
+  if (!res?.data?.repository?.issue || res.errors?.length) {
+    const bare = await graphql(run, issueQuery(cfg, false), vars)
+    // Keep the board's partial answer only when the bare query adds nothing.
+    if (bare.data?.repository?.issue || !res) res = bare
+  }
   const issue = res.data?.repository?.issue
   if (!issue) throw new Error(res.errors?.[0]?.message ?? `${target.repo}#${target.number} not found`)
 
@@ -197,7 +204,7 @@ export async function fetchSnapshot(run: Run, target: Target, cwd: string, cfg: 
     }
   }
 
-  const item = (issue.projectItems?.nodes ?? []).find((n: Json) => n.status || n.extra)
+  const item = (issue.projectItems?.nodes ?? []).find((n: Json) => n && (n.status || n.extra))
   const branch = pr?.head ?? target.branch
 
   return {

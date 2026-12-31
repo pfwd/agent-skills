@@ -21,6 +21,33 @@ const reviewedKey = (repo: string, pr: number) => `reviewed:${repo}#${pr}`
 // Module variables start over at a reload; nothing drawn depends on them.
 let inFlight: Promise<void> | undefined
 const dirCache = new Map<string, string>()
+/**
+ * The target last written. A dispatch reads `$.state` as it stood when the dispatch began,
+ * so a refresh already running checks this, not the state, to see a switch made meanwhile.
+ */
+let latest: Target | undefined
+/** The snapshot last written, for the same reason. */
+let latestSnap: Snapshot | null | undefined
+
+/** The followed issue as last written, for any code but drawing (which reads `$.state` to redraw). */
+const currentTarget = async ($: EngineInterface): Promise<Target | null> =>
+  latest !== undefined ? latest : ((await read($, targetAtom)) ?? null)
+const currentSnap = async ($: EngineInterface): Promise<Snapshot | null> =>
+  latestSnap !== undefined ? latestSnap : ((await read($, snapAtom)) ?? null)
+
+async function writeSnap($: EngineInterface, fn: (s: Snapshot | null) => Snapshot | null) {
+  const base = await currentSnap($)
+  const value = fn(base ?? null)
+  latestSnap = value
+  await update($, snapAtom, () => value)
+}
+/** Review subagents still running, by agent id: the PR head each was briefed on. */
+const reviewing = new Map<string, { repo: string; pr: number; sha: string }>()
+
+// The first line of the independent-review skill's brief, which marks a reviewer subagent.
+const REVIEW_BRIEF = /you are reviewing a code change/i
+
+const sameIssue = (a?: Target | null, b?: Target | null) => !!a && !!b && a.repo === b.repo && a.number === b.number
 
 // The settings, set by `register` from the plugin's options.
 let cfg: Config = configFrom(undefined)
@@ -37,23 +64,32 @@ async function setStatus($: EngineInterface, isLoading: boolean, error?: string)
 }
 
 async function refresh($: EngineInterface): Promise<void> {
-  if (inFlight) return inFlight
+  if (inFlight) {
+    // A refresh is under way; it fetches again if the target changed meanwhile.
+    return inFlight
+  }
   inFlight = (async () => {
-    const target = await read($, targetAtom)
-    if (!target) return
-    await setStatus($, true)
     try {
-      const cwd = await $.session.cwd()
-      const run = runner($)
-      // The review mark is keyed by PR, so look it up once the PR is known.
-      let snap = await fetchSnapshot(run, target, cwd, cfg)
-      if (snap.pr) {
-        const sha = (await $.store.get(reviewedKey(snap.repo, snap.pr.number))) as string | undefined
-        if (sha) snap = { ...snap, reviewedSha: sha }
+      // Fetch until the issue fetched is still the one followed, so a switch mid-fetch never shows the old issue.
+      for (let round = 0; round < 3; round++) {
+        const target = await currentTarget($)
+        if (!target) return
+        await setStatus($, true)
+        const cwd = await $.session.cwd()
+        // The review mark is keyed by PR, so look it up once the PR is known.
+        let snap = await fetchSnapshot(runner($), target, cwd, cfg)
+        if (latest && !sameIssue(target, latest)) continue
+        if (snap.pr) {
+          const sha = (await $.store.get(reviewedKey(snap.repo, snap.pr.number))) as string | undefined
+          if (sha) snap = { ...snap, reviewedSha: sha }
+        }
+        await writeSnap($, () => snap)
+        await setStatus($, false)
+        $.ui.status(statusLine(snap, target, cfg))
+
+        return
       }
-      await update($, snapAtom, () => snap)
       await setStatus($, false)
-      $.ui.status(statusLine(snap, target, cfg))
     } catch (err) {
       await setStatus($, false, err instanceof Error ? err.message : String(err))
     } finally {
@@ -65,12 +101,14 @@ async function refresh($: EngineInterface): Promise<void> {
 }
 
 async function track($: EngineInterface, next: Omit<Target, 'isPinned'>, isPinned: boolean) {
-  const current = await read($, targetAtom)
+  const current = await currentTarget($)
   if (!isPinned && current?.isPinned) return
   const same = current && current.repo === next.repo && current.number === next.number
   if (same && current.isPinned === isPinned && (current.branch === next.branch || !next.branch)) return
-  await update($, targetAtom, () => ({ ...next, branch: next.branch ?? (same ? current.branch : undefined), isPinned }))
-  if (!same) await update($, snapAtom, () => null)
+  const written: Target = { ...next, branch: next.branch ?? (same ? current.branch : undefined), isPinned }
+  latest = written
+  await update($, targetAtom, () => written)
+  if (!same) await writeSnap($, () => null)
   await refresh($)
 }
 
@@ -81,7 +119,7 @@ async function followDir($: EngineInterface, dir: string) {
   const seen = dirCache.get(abs)
   if (seen === '') return
   if (seen) {
-    const t = await read($, targetAtom)
+    const t = await currentTarget($)
     if (t?.isPinned || (t && `${t.repo}#${t.number}` === seen)) return
   }
   const found = await targetFromDir(runner($), abs)
@@ -89,17 +127,21 @@ async function followDir($: EngineInterface, dir: string) {
   if (found) await track($, found, false)
 }
 
+/** Records that a review covered `sha` of a PR, and shows it if the pane follows that PR. */
+async function recordReview($: EngineInterface, repo: string, pr: number, sha: string) {
+  await $.store.set(reviewedKey(repo, pr), sha)
+  await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha } : s))
+  const fresh = await currentSnap($)
+  if (fresh) $.ui.status(statusLine(fresh, await currentTarget($), cfg))
+}
+
 async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
   await refresh($)
-  const snap = await read($, snapAtom)
+  const snap = await currentSnap($)
   if (!snap?.pr) return 'No PR found for the issue the pane follows.'
   const head = snap.pr.headSha
-  const covered = sha && head.startsWith(sha) ? head : sha ? sha : head
-  await $.store.set(reviewedKey(snap.repo, snap.pr.number), covered)
-  await update($, snapAtom, s => (s ? { ...s, reviewedSha: covered } : s))
-  const fresh = await read($, snapAtom)
-  const target = await read($, targetAtom)
-  if (fresh) $.ui.status(statusLine(fresh, target, cfg))
+  const covered = !sha || head.startsWith(sha) ? head : sha
+  await recordReview($, snap.repo, snap.pr.number, covered)
 
   return `Recorded an independent review of ${snap.repo}#${snap.pr.number} at ${covered.slice(0, 7)}.`
 }
@@ -115,14 +157,14 @@ export const register: Register = (on, options) => {
       description: 'Issue factory pane: /factory [owner/repo#n | URL | n | auto | refresh | reviewed]',
       argumentHint: '[owner/repo#n | auto | refresh | reviewed]',
     })
-    const target = await read($, targetAtom)
+    const target = await currentTarget($)
     if (target) {
       void refresh($)
     } else {
       const found = await targetFromDir(runner($), e.cwd).catch(() => undefined)
       if (found) await track($, found, false)
     }
-    if (await read($, targetAtom)) void $.ui.open({ id: PANE, title: TITLE })
+    if (await currentTarget($)) void $.ui.open({ id: PANE, title: TITLE })
     $.clock.every(POLL_MS, () => refresh($))
 
     return started
@@ -140,8 +182,11 @@ export const register: Register = (on, options) => {
       return { text }
     }
     if (arg === 'auto') {
-      const t = await read($, targetAtom)
-      if (t) await update($, targetAtom, () => ({ ...t, isPinned: false }))
+      const t = await currentTarget($)
+      if (t) {
+        latest = { ...t, isPinned: false }
+        await update($, targetAtom, () => ({ ...t, isPinned: false }))
+      }
       const found = await targetFromDir(run, cwd).catch(() => undefined)
       if (found) await track($, found, false)
       await $.ui.open({ id: PANE, title: TITLE })
@@ -163,14 +208,14 @@ export const register: Register = (on, options) => {
       return { text: `Following ${next.repo}#${next.number}. /factory auto goes back to following the branch.` }
     }
 
-    if (!(await read($, targetAtom))) {
+    if (!(await currentTarget($))) {
       const found = await targetFromDir(run, cwd).catch(() => undefined)
       if (found) await track($, found, false)
     } else {
       await refresh($)
     }
     await $.ui.open({ id: PANE, title: TITLE })
-    const t = await read($, targetAtom)
+    const t = await currentTarget($)
 
     return { text: t ? `Issue factory: ${t.repo}#${t.number}.` : 'No feature branch here yet: /factory owner/repo#n picks an issue.' }
   })
@@ -178,10 +223,9 @@ export const register: Register = (on, options) => {
   // Follow the checkouts the session works in, and refresh after GitHub-facing commands.
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
-    const tool = String(e.tool)
     let text = ''
     if (e.tool === 'Bash') text = e.command
-    else if (e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'Read') text = e.file_path.replace(/\/[^/]*$/, '')
+    else if (e.tool === 'Edit' || e.tool === 'Write') text = e.file_path.replace(/\/[^/]*$/, '')
 
     if (text) {
       const dirs = e.tool === 'Bash' ? dirsIn(text, worktrees) : [text]
@@ -192,21 +236,34 @@ export const register: Register = (on, options) => {
       }
     }
 
-    // An independent reviewer subagent whose prompt names the PR's head marks that head reviewed.
-    if (tool === 'Agent' || tool === 'Task') {
-      const input = e as unknown as { prompt?: string; description?: string }
-      const prompt = `${input.description ?? ''}\n${input.prompt ?? ''}`
-      if (/review/i.test(prompt)) {
-        const snap = await read($, snapAtom)
-        const head = snap?.pr?.headSha
-        if (head && [...prompt.matchAll(/\b[0-9a-f]{7,40}\b/g)].some(m => head.startsWith(m[0]))) {
-          $.clock.after(0, () => markReviewed($, head).then(() => undefined))
-        }
+    return result
+    // Watching must never change a call: a failure here replays what the call settled to.
+  }).catch(($, e, next) => next(e))
+
+  // A reviewer subagent briefed on the PR's head (the independent-review brief, naming the
+  // head commit) records a review of that head once it reports back, not when it starts.
+  on('agent.spawn', async ($, e, next) => {
+    const spawned = await next(e)
+    if (spawned.agentId && REVIEW_BRIEF.test(e.prompt)) {
+      const snap = await currentSnap($)
+      const head = snap?.pr?.headSha
+      if (snap?.pr && head && [...e.prompt.matchAll(/\b[0-9a-f]{7,40}\b/g)].some(m => head.startsWith(m[0]))) {
+        reviewing.set(spawned.agentId, { repo: snap.repo, pr: snap.pr.number, sha: head })
       }
     }
 
-    return result
-    // Watching must never change a call: a failure here replays what the call settled to.
+    return spawned
+  }).catch(($, e, next) => next(e))
+
+  on('agent.report', async ($, e, next) => {
+    const reported = await next(e)
+    const briefed = reviewing.get(e.agentId)
+    if (briefed) {
+      reviewing.delete(e.agentId)
+      if (e.status === 'completed') await recordReview($, briefed.repo, briefed.pr, briefed.sha)
+    }
+
+    return reported
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
