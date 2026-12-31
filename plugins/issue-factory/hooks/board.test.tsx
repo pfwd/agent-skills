@@ -538,3 +538,25 @@ test('a row pressed as a refresh of another issue ends still gets its own ticket
   expect((await texts(board)).join('\n')).toContain('#60 Bump deps')
   await board.unmount()
 })
+
+test('a refresh that fails after the ticket moved on fetches the issue now followed', { options: BOARD_OPTIONS }, async ($, on) => {
+  let release = () => {}
+  const holdIssue = new Promise<void>(r => (release = r))
+  fakeGitHub(on, [], { holdIssue, failIssue: true })
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  // #42's fetch is held, then fails; meanwhile the ticket moves to the lone PR #60.
+  const following = $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await clock.settle()
+  const moving = $.command.run({ ...RUN, command: 'factory', args: 'https://github.com/o/lib/pull/60' })
+  await clock.settle()
+  release()
+  await Promise.all([following, moving])
+  await clock.settle()
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  const all = (await texts(ticket)).join('\n')
+  expect(all).toContain('#60 Bump deps')
+  expect(all).not.toContain("Couldn't load")
+  await ticket.unmount()
+})
