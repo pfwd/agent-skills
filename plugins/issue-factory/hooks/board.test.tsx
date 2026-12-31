@@ -63,6 +63,8 @@ type FakeOptions = {
   holdIssue?: Promise<void>
   /** Makes the ticket's issue query fail. */
   failIssue?: boolean
+  /** Holds the ticket's PR query (for a PR row) until it resolves. */
+  holdPr?: { gate?: Promise<void> }
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -99,6 +101,7 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
       return ok({ repositoryOwner: { projectV2: project } })
     }
     if (argv.includes('pullRequest(number: $n)') && argv.includes('...P')) {
+      await fake.holdPr?.gate
       return ok({ repository: { pullRequest: { ...P(60, { title: 'Bump deps' }), labels: { nodes: [] }, assignees: { nodes: [] }, milestone: null } } })
     }
     if (argv.includes('issue(number: $n)')) {
@@ -472,5 +475,30 @@ test('a ticket that fails to load shows the error and Retry in the dashboard', {
   expect((await texts(board)).join('\n')).toContain("Couldn't load: HTTP 401: Bad credentials")
   expect(await board.find({ key: 'retry' })).toBeTruthy()
   expect(await board.find({ key: 'board-back' })).toBeTruthy()
+  await board.unmount()
+})
+
+test('another ticket never shows under a pressed row while its own loads', { options: BOARD_OPTIONS }, async ($, on) => {
+  const holdPr: NonNullable<FakeOptions['holdPr']> = {}
+  fakeGitHub(on, [], { holdPr })
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  expect((await texts(board)).join('\n')).toContain('Add CSV export')
+  await board.press({ key: 'board-back' })
+
+  let release = () => {}
+  holdPr.gate = new Promise<void>(r => (release = r))
+  const pressing = board.press({ key: 'row:o/lib#60' })
+  await clock.settle()
+  const meanwhile = (await texts(board)).join('\n')
+  expect(meanwhile).not.toContain('Add CSV export')
+  expect(meanwhile).toContain('o/lib#60')
+  release()
+  await pressing
+  expect((await texts(board)).join('\n')).toContain('#60 Bump deps')
   await board.unmount()
 })

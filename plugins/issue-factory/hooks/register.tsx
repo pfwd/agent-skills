@@ -128,7 +128,12 @@ async function refresh($: EngineInterface): Promise<void> {
           const review = isNewer ? mine.review : (stored ?? mine?.review)
           if (review) snap = { ...snap, reviewedSha: review.sha, reviewClean: review.isClean }
         }
-        await writeSnap($, () => snap)
+        // Check again with nothing awaited before the write: a switch made while the review
+        // store was read must not get this issue's snapshot.
+        if (latest && !sameIssue(target, latest)) continue
+        const written = snap
+        latestSnap = written
+        await update($, snapAtom, () => written)
         await setStatus($, false)
         $.ui.status(statusLine(snap, target, cfg))
 
@@ -657,16 +662,25 @@ export const register: Register = (on, options) => {
       const { Box: DBox, Button: DButton, Text: DText } = $.ui.resolve(e)
       const followed = await read($, targetAtom)
       const drawn = await read($, snapAtom)
+      const { value: ticketStatus } = await $.state.get(statusRef)
       // Only the pressed row's own ticket: once the ticket follows the row, draw it unless the
       // snapshot is still another issue's. With none yet, the ticket view says it's loading, or
       // shows the error and Retry when the fetch failed.
       const isShown =
         !!followed && `${followed.repo}#${followed.number}` === detail && (!drawn || `${drawn.repo}#${drawn.number}` === detail)
+      // Followed but holding another issue's snapshot, with no fetch running: fetch the row's.
+      if (!isShown && followed && `${followed.repo}#${followed.number}` === detail && !ticketStatus?.isLoading && !ticketStatus?.error) {
+        $.clock.after(0, () => refresh($))
+      }
 
       return (
         <DBox flexDirection="column">
           <DButton key="board-back" label="← Board" onPress={() => closeTicket($)} />
-          <DBox marginTop={1}>{isShown ? await ticketView($, e) : <DText dimColor>Loading {detail}…</DText>}</DBox>
+          <DBox marginTop={1} flexDirection="column">
+            {isShown ? await ticketView($, e) : <DText dimColor>Loading {detail}…</DText>}
+            {!isShown && ticketStatus?.error ? <DText color="error">Couldn't load: {ticketStatus.error}</DText> : null}
+            {!isShown && !ticketStatus?.isLoading ? <DButton key="retry" label="Retry" onPress={() => refresh($)} /> : null}
+          </DBox>
         </DBox>
       )
     }
