@@ -572,3 +572,31 @@ test('a refresh that saw a review whose save then failed is corrected', async ($
   expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 0000000, head is abcdef1')
   await ui.unmount()
 })
+
+test('two overlapping saves that both fail leave the stored review showing', async ($, on) => {
+  fakeHost(on)
+  const clock = mock.clock(on)
+  const kept = new Map<string, unknown>([['reviewed:o/app#51', { sha: '0000000aaaaaaa', isClean: true }]])
+  let held = 0
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', async () => {
+    held++
+    await clock.sleep(1_000 * held)
+    throw new Error('disk full')
+  })
+  on('agent.spawn', () => ({ model: 'm', agentId: 'r3' }))
+  on('agent.report', () => ({ text: 'done' }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await $.agent.spawn({ tool_use_id: 't3', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: true, fork: false, prompt: 'You are reviewing a code change you have never seen before. (head commit abcdef1)' })
+  // The reviewer's save starts first and fails first; the developer's starts second and fails last.
+  const reporting = $.agent.report({ agentId: 'r3', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '## Findings\n### F1: a blocker' })
+  await clock.settle()
+  const marking = $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  await clock.advance(5_000)
+  await Promise.all([reporting, marking])
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 0000000, head is abcdef1')
+  await ui.unmount()
+})

@@ -167,17 +167,14 @@ async function recordReview($: EngineInterface, repo: string, pr: number, sha: s
   const review: Review = { sha, isClean }
   const key = reviewedKey(repo, pr)
   const entry = { review, seq: ++seq, isWriting: true }
-  const previous = recorded.get(key)
   recorded.set(key, entry)
   try {
     await $.store.set(key, review)
   } catch (err) {
-    // Not saved: it must not stand over the store. Put back what it replaced, unless a newer
-    // record has replaced it since, and redraw once any refresh that saw it has finished.
-    if (recorded.get(key) === entry) {
-      if (previous) recorded.set(key, previous)
-      else recorded.delete(key)
-    }
+    // Not saved: it must not stand over the store. Remove it unless a newer record has replaced
+    // it, and put nothing back: a saved review is in the store, and one still being saved draws
+    // itself when its save ends. Redraw once any refresh that saw this one has finished.
+    if (recorded.get(key) === entry) recorded.delete(key)
     const running = inFlight
     $.clock.after(0, async () => {
       await running
