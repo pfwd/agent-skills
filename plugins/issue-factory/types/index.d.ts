@@ -111,6 +111,8 @@ export type BoardRow = {
   verdict: 'ready' | 'blocked' | 'pending' | 'none' | 'merged'
   /** The PR's number, for an issue row with a PR. */
   pr?: number
+  /** For a PR row whose issue isn't listed: the issue it closes, which pressing the row opens. */
+  opens?: { repo: string; number: number }
 }
 
 export type Milestone = {
@@ -130,6 +132,8 @@ export type Board = {
   milestones: Milestone[]
   /** The milestone shown, in milestone view. */
   milestone?: string
+  /** The filter these rows are for. */
+  filter: BoardFilter
   /** More items matched than were fetched. */
   isTruncated: boolean
   fetchedAt: number

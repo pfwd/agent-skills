@@ -17,10 +17,10 @@ const BOARD_TITLE = 'Issue board'
 const BOARD_POLL_MS = 300_000
 
 // Change a tag when that value's fields change: it declines what an earlier version stored.
-const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-1' })
-const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-1' })
+const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-2' })
+const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-2' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
-const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-1' })
+const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-2' })
 const NO_FILTER: BoardFilter = { text: '', repo: '', view: 'recent', milestone: '' }
 const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-1' })
 const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
@@ -257,7 +257,8 @@ async function refreshBoard($: EngineInterface): Promise<void> {
 
         return
       }
-      await $.state.set(boardStatusRef, { isLoading: false })
+      // The filter kept changing: fetch again once this flight has ended.
+      $.clock.after(0, () => refreshBoard($))
     } catch (err) {
       await $.state.set(boardStatusRef, { isLoading: false, error: err instanceof Error ? err.message : String(err) })
     } finally {
@@ -276,14 +277,16 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
 }
 
 async function openBoard($: EngineInterface) {
-  isBoardOpen = true
-  await $.ui.open({ id: BOARD, title: BOARD_TITLE })
+  const { isPlaced } = await $.ui.open({ id: BOARD, title: BOARD_TITLE })
+  isBoardOpen = isPlaced
   await refreshBoard($)
 }
 
 /** Pins the ticket pane to a row's issue, or to its PR when it closes no issue, and opens it. */
 async function openTicket($: EngineInterface, row: BoardRow) {
-  await track($, { repo: row.repo, number: row.number, isPr: row.isPr || undefined }, true)
+  // A PR row whose issue isn't listed opens that issue; one that closes none opens the PR.
+  const next = row.opens ?? { repo: row.repo, number: row.number, isPr: row.isPr || undefined }
+  await track($, next, true)
   await $.ui.open({ id: PANE, title: TITLE, focus: true })
 }
 
@@ -426,6 +429,13 @@ export const register: Register = (on, options) => {
     const filter = (await read($, filterAtom)) ?? NO_FILTER
     const board = await read($, boardAtom)
     const { value: status } = await $.state.get(boardStatusRef)
+    // Drawn means open, after a reload too; a board older than the poll is fetched again.
+    isBoardOpen = true
+    // Not after an error: each redraw would try again at once. The poll and Refresh retry it.
+    if (!status?.isLoading && !status?.error && (!board || Date.now() - board.fetchedAt > BOARD_POLL_MS)) {
+      $.clock.after(0, () => refreshBoard($))
+    }
+    const isStale = !!board && !!board.filter && !sameFilter(board.filter, filter)
     const cols = Math.max(30, e.props.bodyColumns ?? 80)
     const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
     const heading = (s: string) => (
@@ -520,6 +530,13 @@ export const register: Register = (on, options) => {
           ) : (
             <Text dimColor>No open milestones in {filter.repo || 'these repos'}.</Text>
           )
+        ) : null}
+
+        {isStale ? (
+          <Text color="warning">
+            {status?.error ? `Couldn't load this view (${clip(status.error, cols - 40)}): ` : 'Loading this view: '}
+            showing the previous one.
+          </Text>
         ) : null}
 
         {heading('SNAPSHOT')}

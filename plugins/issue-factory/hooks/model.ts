@@ -473,8 +473,11 @@ export function daysAgo(now: number, days: number): string {
   return new Date(now - days * 86_400_000).toISOString().slice(0, 10)
 }
 
+/** Whether GitHub's project filter can quote a milestone title: one with `"` or `\\` it can't. */
+export const filterableMilestone = (title: string) => !/["\\]/.test(title)
+
 /** Quotes a value for GitHub's project filter, so a title with spaces stays one value. */
-const quote = (v: string) => `"${v.replace(/["\\]/g, '')}"`
+const quote = (v: string) => `"${v}"`
 
 /**
  * The project-filter queries that together fetch what the filter shows. The recent view needs two,

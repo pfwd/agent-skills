@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { sortRows } from './board'
-import { boardCounts, boardQueries, currentMilestone } from './model'
+import { boardCounts, boardQueries, currentMilestone, filterableMilestone } from './model'
 import type { BoardRow } from '../types'
 
 const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -52,8 +52,17 @@ const ITEMS = [
   { status: null, content: { __typename: 'DraftIssue' } },
 ]
 
+type FakeOptions = {
+  items?: unknown[]
+  milestones?: { title: string; dueOn: string | null; open: { totalCount: number }; closed: { totalCount: number } }[]
+  /** Makes the items query fail while on. */
+  fail?: { isOn: boolean }
+  /** Each GraphQL query's text, for checking what reaches GitHub. */
+  sent?: string[]
+}
+
 /** Stands in for `gh`: records each board query's filter text. */
-function fakeGitHub(on: On, queries: string[]) {
+function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
   const ok = (data: unknown) => ({ value: { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
   on('session.cwd', () => ({ value: '/work' }))
   on('command.register', () => ({ value: { command: 'factory' } }))
@@ -62,15 +71,23 @@ function fakeGitHub(on: On, queries: string[]) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', (_, e) => {
     const argv = e.argv.join(' ')
+    fake.sent?.push(e.argv.find(a => a.startsWith('query=')) ?? '')
     if (argv.includes('rev-parse') || argv.includes('remote get-url')) {
       return { value: { exitCode: 1, stdout: '', stderr: 'not a repo', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv.includes('milestones(first: 10')) {
-      return ok({ m0: { milestones: { nodes: [{ title: 'M2', dueOn: null, open: { totalCount: 1 }, closed: { totalCount: 0 } }, { title: 'M1', dueOn: '2027-01-15T00:00:00Z', open: { totalCount: 3 }, closed: { totalCount: 1 } }] } }, m1: { milestones: { nodes: [] } } })
+      const nodes = fake.milestones ?? [{ title: 'M2', dueOn: null, open: { totalCount: 1 }, closed: { totalCount: 0 } }, { title: 'M1', dueOn: '2027-01-15T00:00:00Z', open: { totalCount: 3 }, closed: { totalCount: 1 } }]
+
+      return ok({ m0: { milestones: { nodes } }, m1: { milestones: { nodes: [] } } })
+    }
+    if (argv.includes('pullRequests(headRefName: $h0')) {
+      // The PR below a stacked one: still open.
+      return ok({ s0: { pullRequests: { nodes: [{ number: 60, title: 'Bump deps', state: 'OPEN' }] } } })
     }
     if (argv.includes('items(first: 50')) {
       queries.push(e.argv.find(a => a.startsWith('q='))!.slice(2))
-      const project = { title: 'Team board', items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: ITEMS } }
+      if (fake.fail?.isOn) return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502', isStdoutTruncated: false, isStderrTruncated: false } }
+      const project = { title: 'Team board', items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: fake.items ?? ITEMS } }
 
       return ok({ repositoryOwner: { projectV2: project } })
     }
@@ -202,7 +219,9 @@ test('board queries, counts, the current milestone and row order', () => {
   const now = Date.parse('2027-01-15T12:00:00Z')
   expect(boardQueries(f, now)).toEqual(['is:open', 'is:closed closed:>=2027-01-01'])
   expect(boardQueries({ ...f, view: 'milestone' }, now)).toEqual([])
-  expect(boardQueries({ ...f, view: 'milestone', repo: 'o/app' }, now, 'Q1 "launch"')).toEqual(['milestone:"Q1 launch" repo:o/app'])
+  expect(boardQueries({ ...f, view: 'milestone', repo: 'o/app' }, now, 'Q1 launch')).toEqual(['milestone:"Q1 launch" repo:o/app'])
+  expect(filterableMilestone('Q1 launch')).toBe(true)
+  expect(filterableMilestone('v2 "beta"')).toBe(false)
   // A repo that isn't owner/name never reaches the query.
   expect(boardQueries({ ...f, view: 'all', repo: 'x y' }, now)).toEqual([''])
 
@@ -217,4 +236,129 @@ test('board queries, counts, the current milestone and row order', () => {
     stages: [{ label: 'Ticket ready', count: 2 }, { label: 'Marked ready', count: 1 }, { label: 'Done', count: 1 }],
     verdicts: { ready: 1, blocked: 0, pending: 0, merged: 1, none: 2 },
   })
+})
+
+const issueItem = (n: number, repo: string, title: string, milestone: string | null = null) => ({
+  status: { name: 'Todo' },
+  content: { __typename: 'Issue', number: n, title, url: `u${n}`, state: 'OPEN', body: AC, repository: { nameWithOwner: repo }, milestone: milestone ? { title: milestone } : null, blockedBy: { nodes: [] }, closedByPullRequestsReferences: { nodes: [] } },
+})
+
+test('a stacked PR waits for the PR below, as the ticket pane does', { options: BOARD_OPTIONS }, async ($, on) => {
+  const stacked = {
+    status: { name: 'In Progress' },
+    content: { __typename: 'PullRequest', ...P(61, { title: 'On top', baseRefName: '60-x' }), repository: { nameWithOwner: 'o/app' }, milestone: null },
+  }
+  fakeGitHub(on, [], { items: [stacked] })
+  const kept = new Map<string, unknown>([['reviewed:o/app#61', { sha: '6100000aaaaaaa', isClean: true }]])
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', () => ({ value: undefined }))
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  const all = (await texts(ui)).join('\n')
+  // Reviewed, green and mergeable, but the PR below is open.
+  expect(all).toContain('0 ready · 1 blocked')
+  await ui.unmount()
+})
+
+test('a PR row whose issue is not listed opens that issue', { options: BOARD_OPTIONS }, async ($, on) => {
+  const pr = {
+    status: { name: 'In Progress' },
+    content: { __typename: 'PullRequest', ...P(70, { closingIssuesReferences: { nodes: [{ number: 42, repository: { nameWithOwner: 'o/app' } }] } }), repository: { nameWithOwner: 'o/app' }, milestone: null },
+  }
+  fakeGitHub(on, [], { items: [pr] })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#70' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  expect((await ticket.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  await ticket.unmount()
+  await board.unmount()
+})
+
+test('picking a repo narrows the list and the snapshot', { options: BOARD_OPTIONS }, async ($, on) => {
+  // The fake answers every filter with every item: the narrowing must not rest on GitHub alone.
+  fakeGitHub(on, [], { items: [issueItem(1, 'o/app', 'In app'), issueItem(2, 'o/lib', 'In lib')] })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).toContain('2 items')
+  await ui.select({ key: 'repo', value: 'o/lib' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('1 item')
+  expect(all).toContain('lib#2')
+  expect(all).not.toContain('app#1')
+  expect(all).toContain('Branch / worktree 1')
+  await ui.unmount()
+})
+
+test('a view that fails to load says it is showing the previous one', { options: BOARD_OPTIONS }, async ($, on) => {
+  const fail = { isOn: false }
+  fakeGitHub(on, [], { fail })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  fail.isOn = true
+  await ui.select({ key: 'view', value: 'all' })
+  expect((await texts(ui)).join('\n')).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  await ui.unmount()
+})
+
+test('a milestone title with quotes is matched here, not by the project filter', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  fakeGitHub(on, queries, {
+    items: [issueItem(1, 'o/app', 'In beta', 'v2 "beta"'), issueItem(2, 'o/app', 'Elsewhere', 'v3')],
+    milestones: [{ title: 'v2 "beta"', dueOn: '2027-02-01T00:00:00Z', open: { totalCount: 1 }, closed: { totalCount: 0 } }],
+  })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  queries.length = 0
+  await ui.select({ key: 'view', value: 'milestone' })
+  expect(queries).toEqual([''])
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('app#1')
+  expect(all).not.toContain('app#2')
+  await ui.unmount()
+})
+
+test('repo names reach GitHub as variables, never in the query text', { options: BOARD_OPTIONS }, async ($, on) => {
+  const sent: string[] = []
+  fakeGitHub(on, [], { sent })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.select({ key: 'view', value: 'milestone' })
+  await ui.unmount()
+  const milestoneQuery = sent.find(q => q.includes('milestones(first: 10'))!
+  expect(milestoneQuery).toContain('repository(owner: $o0, name: $r0)')
+  expect(sent.some(q => q.includes('o/app') || q.includes('"lib"'))).toBe(false)
+})
+
+test('a dashboard drawn after a reload polls again without /factory board', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  fakeGitHub(on, queries)
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  // No /factory board in this copy: the pane is drawn as a placed pane is after a reload.
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await clock.settle()
+  expect(queries.length).toBeGreaterThan(0)
+  queries.length = 0
+  await clock.advance(300_000)
+  expect(queries.length).toBeGreaterThan(0)
+  await ui.unmount()
 })
