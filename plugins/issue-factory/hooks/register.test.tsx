@@ -85,6 +85,8 @@ type HostOptions = {
   noProjectScope?: boolean
   /** Holds the fetch of this issue number until the test's clock moves on. */
   slowIssue?: { number: number; sleep: (ms: number) => Promise<void>; isStarted?: boolean }
+  /** While on, the issue has no PR. */
+  noPr?: { isOn: boolean }
 }
 
 /** Stands in for `gh` and `git` on the host. */
@@ -112,7 +114,12 @@ function fakeHost(on: On, host: HostOptions = {}) {
       // Answer only what the query asks for, as GitHub does.
       const { projectItems, ...rest } = ISSUE.data.repository.issue
       const items = { nodes: projectItems.nodes.map(({ extra, ...item }) => (argv.includes('extra:') ? { ...item, extra } : item)) }
-      const issue = { ...rest, ...(argv.includes('projectItems') ? { projectItems: items } : {}), title: n === 42 ? 'Add CSV export' : `Issue ${n}` }
+      const issue = {
+        ...rest,
+        ...(argv.includes('projectItems') ? { projectItems: items } : {}),
+        ...(host.noPr?.isOn ? { closedByPullRequestsReferences: { nodes: [] } } : {}),
+        title: n === 42 ? 'Add CSV export' : `Issue ${n}`,
+      }
 
       return ok(JSON.stringify({ data: { repository: { ...ISSUE.data.repository, issue } } }))
     }
@@ -357,14 +364,68 @@ test('marking reviewed covers the head the pane showed, not one pushed since', a
   }
 })
 
-test('marking reviewed with no PR shown needs the commit named', async ($, on) => {
+/** A store the test can read and write directly, as another session would. */
+function keptStore(on: On) {
+  const kept = new Map<string, unknown>()
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', (_, e) => {
+    kept.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+
+  return kept
+}
+
+test('marking reviewed with no issue followed says to pick one', async ($, on) => {
   fakeHost(on)
-  mock.store(on)
+  keptStore(on)
   mock.clock(on)
-  on('ui.toast', () => ({ value: undefined }))
   await $.session.start(SESSION)
-  const answer = await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
-  expect(JSON.stringify(answer)).toContain('/factory reviewed <commit>')
+  expect(JSON.stringify(await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' }))).toContain('No issue is followed')
+})
+
+test('with no PR shown, marking reviewed needs the commit and records the one named', async ($, on) => {
+  const noPr = { isOn: true }
+  fakeHost(on, { noPr })
+  const kept = keptStore(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+
+  // The PR opens after the pane last looked: a bare mark is refused and nothing is stored.
+  noPr.isOn = false
+  expect(JSON.stringify(await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' }))).toContain('/factory reviewed <commit>')
+  expect([...kept.keys()].filter(k => k.startsWith('reviewed:'))).toEqual([])
+
+  // Naming a commit records that commit, not the head fetched now.
+  await $.command.run({ ...RUN, command: 'factory', args: 'reviewed 1234567' })
+  await clock.settle()
+  expect(kept.get('reviewed:o/app#51')).toEqual({ sha: '1234567', isClean: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 1234567, head is abcdef1')
+  await ui.unmount()
+})
+
+test('a newer review another session stored shows after this one recorded its own', async ($, on) => {
+  fakeHost(on)
+  const kept = keptStore(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  // The refresh the mark started finishes before the other session writes.
+  await clock.settle()
+  PR.headRefOid = '9999999aaaaaaa'
+  try {
+    kept.set('reviewed:o/app#51', { sha: '9999999aaaaaaa', isClean: true })
+    await $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers 9999999')
+    await ui.unmount()
+  } finally {
+    PR.headRefOid = 'abcdef1234567890'
+  }
 })
 
 test('the pane button records the head it showed', async ($, on) => {

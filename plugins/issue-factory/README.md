@@ -26,7 +26,7 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
 - `/factory` opens the pane. It follows the issue of the feature branch the session works in: a branch named `<issue>-short-description`, in the session's folder or in any folder a command runs `git -C`, `cd` or `pushd` into or a file is edited in.
 - `/factory owner/repo#42`, `/factory 42` (in the current repo), or an issue or PR URL pins an issue. `/factory auto` goes back to following the branch.
 - A subagent briefed with the [independent-review](../../skills/independent-review/SKILL.md) brief on the PR's head commit records a review of that commit when it reports back. A report whose Findings say "No findings" passes; one with findings shows as raised findings to triage until you confirm it.
-- `/factory reviewed [sha]`, or the pane's button, records that the head the pane shows (or that commit) has been reviewed and its findings triaged. Reviews are kept on your machine, not on GitHub.
+- `/factory reviewed [sha]`, or the pane's button, records that the head the pane shows (or that commit) has been reviewed and its findings triaged. While the pane shows no PR, it needs the commit named. Reviews are kept on your machine, not on GitHub.
 - `/factory refresh` reloads. The pane also refreshes every two minutes, and a few seconds after `gh pr`, `gh issue`, `gh stack`, `gh project` and `git push` commands.
 
 ## Settings

@@ -61,8 +61,13 @@ async function writeSnap($: EngineInterface, fn: (s: Snapshot | null) => Snapsho
   latestSnap = value
   await update($, snapAtom, () => value)
 }
-/** Reviews recorded by this copy, by store key: they win over a store read a refresh made before them. */
-const recorded = new Map<string, Review>()
+/**
+ * Reviews recorded by this copy, by store key, with the write's sequence number. One wins over
+ * the store only in a refresh that began before it was written (whose read may predate it);
+ * any later refresh reads the store, so a newer review written elsewhere shows.
+ */
+const recorded = new Map<string, { review: Review; seq: number }>()
+let seq = 0
 /** Review subagents still running, by agent id: the PR head each was briefed on. */
 const reviewing = new Map<string, { repo: string; pr: number; sha: string }>()
 
@@ -94,6 +99,8 @@ async function refresh($: EngineInterface): Promise<void> {
     try {
       // Fetch until the issue fetched is still the one followed, so a switch mid-fetch never shows the old issue.
       for (let round = 0; round < 3; round++) {
+        // Reviews this copy records after this point may be newer than the store read below.
+        const startedAt = seq
         const target = await currentTarget($)
         if (!target) return
         await setStatus($, true)
@@ -104,7 +111,10 @@ async function refresh($: EngineInterface): Promise<void> {
         if (snap.pr) {
           const key = reviewedKey(snap.repo, snap.pr.number)
           const stored = readReview(await $.store.get(key))
-          const review = recorded.get(key) ?? stored
+          const mine = recorded.get(key)
+          const isNewer = mine !== undefined && mine.seq > startedAt
+          if (mine && !isNewer) recorded.delete(key)
+          const review = isNewer ? mine.review : (stored ?? mine?.review)
           if (review) snap = { ...snap, reviewedSha: review.sha, reviewClean: review.isClean }
         }
         await writeSnap($, () => snap)
@@ -154,7 +164,7 @@ async function followDir($: EngineInterface, dir: string) {
 /** Records that a review covered `sha` of a PR, and shows it if the pane follows that PR. */
 async function recordReview($: EngineInterface, repo: string, pr: number, sha: string, isClean: boolean) {
   const review: Review = { sha, isClean }
-  recorded.set(reviewedKey(repo, pr), review)
+  recorded.set(reviewedKey(repo, pr), { review, seq: ++seq })
   await $.store.set(reviewedKey(repo, pr), review)
   await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha, reviewClean: isClean } : s))
   const fresh = await currentSnap($)
@@ -169,6 +179,7 @@ async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
   let snap = await currentSnap($)
   if (!snap?.pr) {
     // The pane showed no head, so one fetched now can be vouched for only by naming it.
+    if (!(await currentTarget($))) return 'No issue is followed yet: /factory owner/repo#n picks one.'
     if (!sha) return 'The pane shows no PR yet: check its head, then run /factory reviewed <commit>.'
     await refresh($)
     snap = await currentSnap($)
