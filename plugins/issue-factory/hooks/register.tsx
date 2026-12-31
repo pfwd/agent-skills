@@ -1,20 +1,29 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Ref, Snapshot, Target } from '../types'
+import type { BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
+import { fetchBoard } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
-import { configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, stages, statusLine } from './model'
+import { boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
 import type { Config, StageState } from './model'
 
 const PANE = 'issue-factory'
 const TITLE = 'Issue factory'
 const POLL_MS = 120_000
 
+const BOARD = 'issue-factory-board'
+const BOARD_TITLE = 'Issue board'
+const BOARD_POLL_MS = 300_000
+
 // Change a tag when that value's fields change: it declines what an earlier version stored.
 const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-1' })
 const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-1' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
+const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-1' })
+const NO_FILTER: BoardFilter = { text: '', repo: '', view: 'recent', milestone: '' }
+const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-1' })
+const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
 
 const reviewedKey = (repo: string, pr: number) => `reviewed:${repo}#${pr}`
 
@@ -216,6 +225,68 @@ async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
   return `Recorded an independent review of ${snap.repo}#${snap.pr.number} at ${covered.slice(0, 7)}.`
 }
 
+// The dashboard. Its filter, like the target, is kept here as last written, since a dispatch
+// reads `$.state` as it stood when the dispatch began.
+let latestFilter: BoardFilter | undefined
+let boardInFlight: Promise<void> | undefined
+let isBoardOpen = false
+
+const currentFilter = async ($: EngineInterface): Promise<BoardFilter> => latestFilter ?? (await read($, filterAtom)) ?? NO_FILTER
+const sameFilter = (a: BoardFilter, b: BoardFilter) =>
+  a.text === b.text && a.repo === b.repo && a.view === b.view && a.milestone === b.milestone
+
+/** The review a PR has, as the ticket pane records it (this copy's own record first). */
+async function reviewOf($: EngineInterface, repo: string, pr: number): Promise<Review | undefined> {
+  const key = reviewedKey(repo, pr)
+
+  return recorded.get(key)?.review ?? readReview(await $.store.get(key))
+}
+
+async function refreshBoard($: EngineInterface): Promise<void> {
+  if (boardInFlight) return boardInFlight
+  boardInFlight = (async () => {
+    try {
+      // Fetch until the filter fetched is still the one set, so a change mid-fetch is never lost.
+      for (let round = 0; round < 3; round++) {
+        const filter = await currentFilter($)
+        await $.state.set(boardStatusRef, { isLoading: true })
+        const board = await fetchBoard(runner($), cfg, filter, (repo, pr) => reviewOf($, repo, pr), Date.now())
+        if (!sameFilter(filter, await currentFilter($))) continue
+        await update($, boardAtom, () => board)
+        await $.state.set(boardStatusRef, { isLoading: false })
+
+        return
+      }
+      await $.state.set(boardStatusRef, { isLoading: false })
+    } catch (err) {
+      await $.state.set(boardStatusRef, { isLoading: false, error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      boardInFlight = undefined
+    }
+  })()
+
+  return boardInFlight
+}
+
+async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
+  const next = { ...(await currentFilter($)), ...patch }
+  latestFilter = next
+  await update($, filterAtom, () => next)
+  await refreshBoard($)
+}
+
+async function openBoard($: EngineInterface) {
+  isBoardOpen = true
+  await $.ui.open({ id: BOARD, title: BOARD_TITLE })
+  await refreshBoard($)
+}
+
+/** Pins the ticket pane to a row's issue, or to its PR when it closes no issue, and opens it. */
+async function openTicket($: EngineInterface, row: BoardRow) {
+  await track($, { repo: row.repo, number: row.number, isPr: row.isPr || undefined }, true)
+  await $.ui.open({ id: PANE, title: TITLE, focus: true })
+}
+
 export const register: Register = (on, options) => {
   cfg = configFrom(options)
   const worktrees = globPattern(cfg.worktreeGlob)
@@ -224,8 +295,8 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     await $.command.register({
       name: 'factory',
-      description: 'Issue factory pane: /factory [owner/repo#n | URL | n | auto | refresh | reviewed]',
-      argumentHint: '[owner/repo#n | auto | refresh | reviewed]',
+      description: 'Issue factory pane: /factory [owner/repo#n | URL | n | board | auto | refresh | reviewed]',
+      argumentHint: '[owner/repo#n | board | auto | refresh | reviewed]',
     })
     const target = await currentTarget($)
     if (target) {
@@ -236,6 +307,7 @@ export const register: Register = (on, options) => {
     }
     if (await currentTarget($)) void $.ui.open({ id: PANE, title: TITLE })
     $.clock.every(POLL_MS, () => refresh($))
+    $.clock.every(BOARD_POLL_MS, () => (isBoardOpen ? refreshBoard($) : undefined))
 
     return started
   })
@@ -245,6 +317,12 @@ export const register: Register = (on, options) => {
     const cwd = await $.session.cwd()
     const run = runner($)
 
+    if (arg === 'board') {
+      await openBoard($)
+      const board = await read($, boardAtom)
+
+      return { text: board ? `Issue board: ${board.rows.length} items.` : 'Issue board opened.' }
+    }
     if (arg === 'reviewed' || arg.startsWith('reviewed ')) {
       const text = await markReviewed($, arg.split(/\s+/)[1])
       await $.ui.open({ id: PANE, title: TITLE })
@@ -269,8 +347,8 @@ export const register: Register = (on, options) => {
       let next: Omit<Target, 'isPinned'> = { repo: ref.repo, number: ref.number }
       if (ref.isPr) {
         const issue = await issueForPr(run, ref.repo, ref.number).catch(() => undefined)
-        if (!issue) return { text: `${ref.repo}#${ref.number} doesn't close an issue, and its branch names none.` }
-        next = issue
+        // A PR that closes no issue is followed on its own.
+        next = issue ?? { repo: ref.repo, number: ref.number, isPr: true }
       }
       await track($, next, true)
       await $.ui.open({ id: PANE, title: TITLE })
@@ -335,6 +413,152 @@ export const register: Register = (on, options) => {
 
     return reported
   }).catch(($, e, next) => next(e))
+
+  // The dashboard polls only while it is open.
+  on('ui.close', async ($, e, next) => {
+    if (e.id === BOARD) isBoardOpen = false
+
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: BOARD }, async ($, e) => {
+    const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const filter = (await read($, filterAtom)) ?? NO_FILTER
+    const board = await read($, boardAtom)
+    const { value: status } = await $.state.get(boardStatusRef)
+    const cols = Math.max(30, e.props.bodyColumns ?? 80)
+    const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
+    const heading = (s: string) => (
+      <Box marginTop={1}>
+        <Text weight="bold" dimColor>
+          {s}
+        </Text>
+      </Box>
+    )
+
+    if (!cfg.boardOwner || !cfg.boardNumber) {
+      return (
+        <Box flexDirection="column">
+          <Text>No project board is set.</Text>
+          <Text dimColor>Set boardOwner (an organisation or user) and boardNumber in /config, then /factory board.</Text>
+        </Box>
+      )
+    }
+
+    const rows = board?.rows ?? []
+    const counts = boardCounts(rows)
+    const repos = board?.repos ?? cfg.repos
+    const short = (repo: string) => (repos.length > 1 || !repos.includes(repo) ? repo.split('/')[1] ?? repo : '')
+    const inView = filter.repo ? (board?.milestones ?? []).filter(m => m.repo === filter.repo) : (board?.milestones ?? [])
+    const titles = [...new Set(inView.map(m => m.title))]
+    const shown = board?.milestone
+    const ofShown = inView.filter(m => m.title === shown)
+    const due = ofShown.map(m => m.dueOn).filter(Boolean).sort()[0]
+    const done = ofShown.reduce((n, m) => n + m.closed, 0)
+    const total = ofShown.reduce((n, m) => n + m.closed + m.open, 0)
+    const verdict: Record<BoardRow['verdict'], { text: string; color?: 'success' | 'warning' | 'subtle' | 'merged' }> = {
+      ready: { text: 'ready to merge', color: 'success' },
+      blocked: { text: 'blocked', color: 'warning' },
+      pending: { text: 'waiting on GitHub', color: 'subtle' },
+      merged: { text: 'merged', color: 'merged' },
+      none: { text: '' },
+    }
+    const v = counts.verdicts
+    const age = board ? Math.round((Date.now() - board.fetchedAt) / 60_000) : 0
+
+    return (
+      <Box flexDirection="column">
+        <Text weight="bold">
+          {board?.title || 'Project board'}
+          <Text dimColor>
+            {' '}
+            · {rows.length} {rows.length === 1 ? 'item' : 'items'}
+            {status?.isLoading ? ' · loading…' : ''}
+          </Text>
+        </Text>
+
+        <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+          <Input key="search" label="Search" placeholder="words, label:bug, assignee:@me…" value={filter.text} onSubmit={text => setFilter($, { text })} />
+          <Select
+            key="repo"
+            label="Repo"
+            value={filter.repo}
+            options={[{ value: '', label: 'All repos' }, ...repos.map(r => ({ value: r, label: r }))]}
+            onSelect={repo => setFilter($, { repo, milestone: '' })}
+          />
+          <Select
+            key="view"
+            label="View"
+            value={filter.view}
+            options={[
+              { value: 'recent', label: `Last ${RECENT_DAYS} days` },
+              { value: 'milestone', label: 'Milestone' },
+              { value: 'all', label: 'All' },
+            ]}
+            onSelect={view => setFilter($, { view: view === 'milestone' || view === 'all' ? view : 'recent' })}
+          />
+          {filter.view === 'milestone' && titles.length ? (
+            <Select
+              key="milestone"
+              label="Milestone"
+              value={filter.milestone}
+              options={[{ value: '', label: 'Current' }, ...titles.map(t => ({ value: t, label: t }))]}
+              onSelect={milestone => setFilter($, { milestone })}
+            />
+          ) : null}
+        </Box>
+
+        {filter.view === 'milestone' ? (
+          shown ? (
+            <Text>
+              Milestone <Text weight="bold">{shown}</Text>
+              <Text dimColor>
+                {due ? ` · due ${due.slice(0, 10)}` : ''}
+                {total ? ` · ${done}/${total} closed` : ''}
+              </Text>
+            </Text>
+          ) : (
+            <Text dimColor>No open milestones in {filter.repo || 'these repos'}.</Text>
+          )
+        ) : null}
+
+        {heading('SNAPSHOT')}
+        {rows.length === 0 ? <Text dimColor>Nothing matches.</Text> : null}
+        {counts.stages.length ? <Text>{counts.stages.map(c => `${c.label} ${c.count}`).join(' · ')}</Text> : null}
+        {v.ready + v.blocked + v.pending + v.merged ? (
+          <Text>
+            PRs: <Text color="success">{v.ready} ready</Text> · <Text color="warning">{v.blocked} blocked</Text> · <Text dimColor>{v.pending} waiting</Text> ·{' '}
+            <Text color="merged">{v.merged} merged</Text>
+            {v.none ? <Text dimColor> · {v.none} with no PR</Text> : null}
+          </Text>
+        ) : null}
+
+        {heading(`ITEMS${rows.length ? ` (${rows.length})` : ''}`)}
+        {rows.slice(0, 150).map(r => {
+          const name = `${short(r.repo)}#${r.number}${r.isPr ? ' PR' : ''}`
+          const tail = `${r.stage}${r.milestone && filter.view !== 'milestone' ? ` · ${r.milestone}` : ''}`
+
+          return (
+            <Button key={`row:${r.repo}#${r.number}`} plain onPress={() => openTicket($, r)}>
+              <Text dimColor={r.state !== 'OPEN'}>{name}</Text> {clip(r.title, Math.max(12, cols - name.length - tail.length - 22))}{' '}
+              <Text dimColor>{tail}</Text>
+              {verdict[r.verdict].text ? <Text color={verdict[r.verdict].color}> {verdict[r.verdict].text}</Text> : null}
+            </Button>
+          )
+        })}
+        {rows.length > 150 ? <Text dimColor>…and {rows.length - 150} more: narrow the filter.</Text> : null}
+        {board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
+
+        <Box marginTop={1} flexDirection="row" gap={1}>
+          <Button key="board-refresh" label={status?.isLoading ? 'Refreshing…' : 'Refresh'} onPress={() => refreshBoard($)} />
+          <Text dimColor>
+            {board ? `Updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
+            {status?.error ? ` · ${clip(status.error, cols - 20)}` : ''}
+          </Text>
+        </Box>
+      </Box>
+    )
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Link } = $.ui.resolve(e)
@@ -421,7 +645,8 @@ export const register: Register = (on, options) => {
     const ageText = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`
     const meta = [
       snap.repo,
-      snap.state.toLowerCase(),
+      snap.isPr ? `PR ${snap.state.toLowerCase()}` : snap.state.toLowerCase(),
+      snap.milestone && `milestone: ${snap.milestone}`,
       ...snap.labels,
       snap.board?.status && `board: ${snap.board.status}`,
       snap.board?.extra && `${snap.board.extra.name.toLowerCase()}: ${snap.board.extra.value}`,

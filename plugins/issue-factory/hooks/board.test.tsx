@@ -1,0 +1,220 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { sortRows } from './board'
+import { boardCounts, boardQueries, currentMilestone } from './model'
+import type { BoardRow } from '../types'
+
+const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
+const SESSION = { cwd: '/work', surface: 'desktop', isInteractive: true } as const
+const pane = (requestId: string) =>
+  ({
+    plugin: 'issue-factory',
+    component: 'Pane',
+    requestId,
+    props: { title: '', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 80 }, view: {} },
+  }) as const
+const BOARD = pane('issue-factory-board')
+const TICKET = pane('issue-factory')
+const BOARD_OPTIONS = { boardOwner: 'o', boardNumber: '3', repos: 'o/app,o/lib' }
+
+const P = (n: number, extra: object = {}) => ({
+  number: n,
+  title: `PR ${n}`,
+  url: `https://github.com/o/app/pull/${n}`,
+  state: 'OPEN',
+  isDraft: false,
+  body: '## Testing\n\nran',
+  baseRefName: 'main',
+  headRefName: `${n}-x`,
+  headRefOid: `${n}00000aaaaaaa`,
+  mergeable: 'MERGEABLE',
+  mergeStateStatus: 'CLEAN',
+  reviewDecision: null,
+  closingIssuesReferences: { nodes: [] },
+  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS', contexts: { nodes: [] } } } }] },
+  reviewThreads: { nodes: [] },
+  ...extra,
+})
+
+const AC = '### Acceptance criteria\n\n```gherkin\nScenario: x\n```'
+const ITEMS = [
+  // An issue with a draft PR, which is also on the board and folds into the issue's row.
+  { status: { name: 'In Progress' }, content: { __typename: 'Issue', number: 42, title: 'Add CSV export', url: 'u42', state: 'OPEN', body: AC, repository: { nameWithOwner: 'o/app' }, milestone: { title: 'M1' }, blockedBy: { nodes: [] }, closedByPullRequestsReferences: { nodes: [P(51, { isDraft: true })] } } },
+  { status: { name: 'In Progress' }, content: { __typename: 'PullRequest', ...P(51, { isDraft: true, closingIssuesReferences: { nodes: [{ number: 42, repository: { nameWithOwner: 'o/app' } }] } }), repository: { nameWithOwner: 'o/app' }, milestone: null } },
+  // An issue not started.
+  { status: { name: 'Todo' }, content: { __typename: 'Issue', number: 43, title: 'Schedule exports', url: 'u43', state: 'OPEN', body: AC, repository: { nameWithOwner: 'o/app' }, milestone: null, blockedBy: { nodes: [] }, closedByPullRequestsReferences: { nodes: [] } } },
+  // A PR that closes no issue.
+  { status: { name: 'In Progress' }, content: { __typename: 'PullRequest', ...P(60, { title: 'Bump deps' }), repository: { nameWithOwner: 'o/lib' }, milestone: null } },
+  // A repo the settings leave out.
+  { status: { name: 'Todo' }, content: { __typename: 'Issue', number: 7, title: 'Elsewhere', url: 'u7', state: 'OPEN', body: AC, repository: { nameWithOwner: 'o/other' }, milestone: null, blockedBy: { nodes: [] }, closedByPullRequestsReferences: { nodes: [] } } },
+  // A draft issue: no repository.
+  { status: null, content: { __typename: 'DraftIssue' } },
+]
+
+/** Stands in for `gh`: records each board query's filter text. */
+function fakeGitHub(on: On, queries: string[]) {
+  const ok = (data: unknown) => ({ value: { exitCode: 0, stdout: JSON.stringify({ data }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+  on('session.cwd', () => ({ value: '/work' }))
+  on('command.register', () => ({ value: { command: 'factory' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => {
+    const argv = e.argv.join(' ')
+    if (argv.includes('rev-parse') || argv.includes('remote get-url')) {
+      return { value: { exitCode: 1, stdout: '', stderr: 'not a repo', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (argv.includes('milestones(first: 10')) {
+      return ok({ m0: { milestones: { nodes: [{ title: 'M2', dueOn: null, open: { totalCount: 1 }, closed: { totalCount: 0 } }, { title: 'M1', dueOn: '2027-01-15T00:00:00Z', open: { totalCount: 3 }, closed: { totalCount: 1 } }] } }, m1: { milestones: { nodes: [] } } })
+    }
+    if (argv.includes('items(first: 50')) {
+      queries.push(e.argv.find(a => a.startsWith('q='))!.slice(2))
+      const project = { title: 'Team board', items: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: ITEMS } }
+
+      return ok({ repositoryOwner: { projectV2: project } })
+    }
+    if (argv.includes('pullRequest(number: $n)') && argv.includes('...P')) {
+      return ok({ repository: { pullRequest: { ...P(60, { title: 'Bump deps' }), labels: { nodes: [] }, assignees: { nodes: [] }, milestone: null } } })
+    }
+    if (argv.includes('issue(number: $n)')) {
+      const issue = ITEMS[0]!.content as Record<string, unknown>
+
+      return ok({ repository: { issue: { ...issue, labels: { nodes: [] }, assignees: { nodes: [] }, subIssues: { nodes: [] }, blocking: { nodes: [] } }, byBranch: { nodes: [] } } })
+    }
+
+    return ok({})
+  })
+}
+
+const texts = async (ui: { findAll: (q: { type: 'Text' }) => Promise<{ text: string }[]> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text)
+
+test('the dashboard lists the board with a snapshot, folding PRs into their issues', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  fakeGitHub(on, queries)
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BOARD, surface })
+    const all = (await texts(ui)).join('\n')
+    expect(all).toContain('Team board')
+    expect(all).toContain('3 items')
+    // #42's draft PR is #51: one row, at the review stage; #43 not started; the lone PR #60.
+    expect(all).toContain('app#42')
+    expect(all).not.toContain('app#51')
+    expect(all).toContain('lib#60 PR')
+    expect(all).not.toContain('Elsewhere')
+    expect(all).toContain('Branch / worktree 1 · Independent review 2')
+    // Neither PR has a recorded review, so neither is ready.
+    expect(all).toContain('PRs: 0 ready · 2 blocked · 0 waiting · 0 merged · 1 with no PR')
+    await ui.unmount()
+  }
+  // The recent view asks for open items and items closed in the last 14 days.
+  expect(queries[0]).toBe('is:open')
+  expect(queries[1]).toMatch(/^is:closed closed:>=\d{4}-\d\d-\d\d$/)
+})
+
+test('the repo drop-down offers the configured repos, and filters re-query', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  fakeGitHub(on, queries)
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'desktop' })
+  const repo = await ui.find({ key: 'repo' })
+  expect(JSON.stringify(repo)).toContain('o/lib')
+  expect(JSON.stringify(repo)).not.toContain('o/other')
+
+  queries.length = 0
+  await ui.select({ key: 'repo', value: 'o/lib' })
+  expect(queries).toEqual(['is:open repo:o/lib', expect.stringMatching(/^is:closed closed:>=\S+ repo:o\/lib$/)])
+  queries.length = 0
+  await ui.input({ key: 'search', text: 'export' })
+  expect(queries[0]).toBe('is:open repo:o/lib export')
+  queries.length = 0
+  await ui.select({ key: 'view', value: 'all' })
+  expect(queries).toEqual(['repo:o/lib export'])
+  await ui.unmount()
+})
+
+test('the milestone view starts on the milestone due soonest', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  fakeGitHub(on, queries)
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  let ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  queries.length = 0
+  await ui.select({ key: 'view', value: 'milestone' })
+  expect(queries).toEqual(['milestone:"M1"'])
+  await ui.unmount()
+  ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('due 2027-01-15')
+  expect(all).toContain('1/4 closed')
+  queries.length = 0
+  await ui.select({ key: 'milestone', value: 'M2' })
+  expect(queries).toEqual(['milestone:"M2"'])
+  await ui.unmount()
+})
+
+test('pressing a row opens the ticket pane on its issue, or on a lone PR', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  let ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  expect((await ticket.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  await ticket.unmount()
+
+  await board.press({ key: 'row:o/lib#60' })
+  ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  const all = (await texts(ticket)).join('\n')
+  expect(all).toContain('#60 Bump deps')
+  expect(all).toContain('PR open')
+  // A PR with no issue has no ticket stage.
+  expect(all).toContain('– Ticket ready')
+  await ticket.unmount()
+  await board.unmount()
+})
+
+test('with no board set, the dashboard says which settings to set', async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).toContain('Set boardOwner (an organisation or user) and boardNumber')
+  await ui.unmount()
+})
+
+test('board queries, counts, the current milestone and row order', () => {
+  const f = { text: '', repo: '', view: 'recent', milestone: '' } as const
+  const now = Date.parse('2027-01-15T12:00:00Z')
+  expect(boardQueries(f, now)).toEqual(['is:open', 'is:closed closed:>=2027-01-01'])
+  expect(boardQueries({ ...f, view: 'milestone' }, now)).toEqual([])
+  expect(boardQueries({ ...f, view: 'milestone', repo: 'o/app' }, now, 'Q1 "launch"')).toEqual(['milestone:"Q1 launch" repo:o/app'])
+  // A repo that isn't owner/name never reaches the query.
+  expect(boardQueries({ ...f, view: 'all', repo: 'x y' }, now)).toEqual([''])
+
+  expect(currentMilestone([])).toBeUndefined()
+  expect(currentMilestone([{ repo: 'a', title: 'later', dueOn: '2027-03-01', open: 0, closed: 0 }, { repo: 'a', title: 'none', open: 0, closed: 0 }, { repo: 'a', title: 'soon', dueOn: '2027-02-01', open: 0, closed: 0 }])).toBe('soon')
+  expect(currentMilestone([{ repo: 'a', title: 'only', open: 0, closed: 0 }])).toBe('only')
+
+  const row = (n: number, stage: string, state = 'OPEN', verdict: BoardRow['verdict'] = 'none'): BoardRow => ({ repo: 'o/app', number: n, isPr: false, title: '', url: '', state, stage, stageState: 'current', verdict })
+  const rows = [row(1, 'Ticket ready'), row(2, 'Done', 'CLOSED', 'merged'), row(3, 'Marked ready', 'OPEN', 'ready'), row(4, 'Ticket ready')]
+  expect(sortRows(rows).map(r => r.number)).toEqual([3, 4, 1, 2])
+  expect(boardCounts(rows)).toEqual({
+    stages: [{ label: 'Ticket ready', count: 2 }, { label: 'Marked ready', count: 1 }, { label: 'Done', count: 1 }],
+    verdicts: { ready: 1, blocked: 0, pending: 0, merged: 1, none: 2 },
+  })
+})
