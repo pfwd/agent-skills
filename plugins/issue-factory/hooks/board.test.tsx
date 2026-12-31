@@ -502,3 +502,39 @@ test('another ticket never shows under a pressed row while its own loads', { opt
   expect((await texts(board)).join('\n')).toContain('#60 Bump deps')
   await board.unmount()
 })
+
+test('a row pressed as a refresh of another issue ends still gets its own ticket', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  const clock = mock.clock(on)
+  // Holds the last write of a ticket refresh, after its final check: the window a press can join.
+  let release = () => {}
+  const hold = { isOn: false, isStarted: false, gate: new Promise<void>(r => (release = r)) }
+  on('state.set', async (_, e, next) => {
+    const value = e.value as { isLoading?: boolean } | undefined
+    if (hold.isOn && e.key === 'status' && value?.isLoading === false) {
+      hold.isOn = false
+      hold.isStarted = true
+      await hold.gate
+    }
+
+    return next(e)
+  })
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  await board.press({ key: 'board-back' })
+
+  hold.isOn = true
+  const refreshing = $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+  for (let i = 0; i < 50 && !hold.isStarted; i++) await clock.settle()
+  expect(hold.isStarted).toBe(true)
+  const pressing = board.press({ key: 'row:o/lib#60' })
+  await clock.settle()
+  release()
+  await Promise.all([refreshing, pressing])
+  await clock.settle()
+  expect((await texts(board)).join('\n')).toContain('#60 Bump deps')
+  await board.unmount()
+})

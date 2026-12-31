@@ -105,6 +105,8 @@ async function refresh($: EngineInterface): Promise<void> {
     // A refresh is under way; it fetches again if the target changed meanwhile.
     return inFlight
   }
+  // The issue this flight last fetched, written or failed: checked against the followed one when it ends.
+  let fetchedFor: Target | undefined
   inFlight = (async () => {
     try {
       // Fetch until the issue fetched is still the one followed, so a switch mid-fetch never shows the old issue.
@@ -113,6 +115,7 @@ async function refresh($: EngineInterface): Promise<void> {
         const startedAt = seq
         const target = await currentTarget($)
         if (!target) return
+        fetchedFor = target
         await setStatus($, true)
         const cwd = await $.session.cwd()
         // The review mark is keyed by PR, so look it up once the PR is known.
@@ -144,6 +147,8 @@ async function refresh($: EngineInterface): Promise<void> {
       await setStatus($, false, err instanceof Error ? err.message : String(err))
     } finally {
       inFlight = undefined
+      // A switch that joined this flight after its last check was never fetched: fetch it now.
+      if (latest && fetchedFor && !sameIssue(latest, fetchedFor)) $.clock.after(0, () => refresh($))
     }
   })()
 
@@ -666,10 +671,10 @@ export const register: Register = (on, options) => {
       // Only the pressed row's own ticket: once the ticket follows the row, draw it unless the
       // snapshot is still another issue's. With none yet, the ticket view says it's loading, or
       // shows the error and Retry when the fetch failed.
-      const isShown =
-        !!followed && `${followed.repo}#${followed.number}` === detail && (!drawn || `${drawn.repo}#${drawn.number}` === detail)
+      const isFollowed = !!followed && `${followed.repo}#${followed.number}` === detail
+      const isShown = isFollowed && (!drawn || `${drawn.repo}#${drawn.number}` === detail)
       // Followed but holding another issue's snapshot, with no fetch running: fetch the row's.
-      if (!isShown && followed && `${followed.repo}#${followed.number}` === detail && !ticketStatus?.isLoading && !ticketStatus?.error) {
+      if (!isShown && isFollowed && !ticketStatus?.isLoading && !ticketStatus?.error) {
         $.clock.after(0, () => refresh($))
       }
 
@@ -678,8 +683,9 @@ export const register: Register = (on, options) => {
           <DButton key="board-back" label="← Board" onPress={() => closeTicket($)} />
           <DBox marginTop={1} flexDirection="column">
             {isShown ? await ticketView($, e) : <DText dimColor>Loading {detail}…</DText>}
-            {!isShown && ticketStatus?.error ? <DText color="error">Couldn't load: {ticketStatus.error}</DText> : null}
-            {!isShown && !ticketStatus?.isLoading ? <DButton key="retry" label="Retry" onPress={() => refresh($)} /> : null}
+            {/* The error and Retry are the pressed row's only once the ticket follows it. */}
+            {!isShown && isFollowed && ticketStatus?.error ? <DText color="error">Couldn't load: {ticketStatus.error}</DText> : null}
+            {!isShown && isFollowed && !ticketStatus?.isLoading ? <DButton key="retry" label="Retry" onPress={() => refresh($)} /> : null}
           </DBox>
         </DBox>
       )
