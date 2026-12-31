@@ -1,0 +1,353 @@
+// Pure logic: no `$`, so the tests exercise it directly.
+import type { Snapshot, Target } from '../types'
+
+export type StageState = 'done' | 'current' | 'warn' | 'todo' | 'skip'
+export type Stage = { label: string; state: StageState; note?: string }
+export type Check = { label: string; ok: boolean | null; note?: string }
+
+/** The plugin's settings, read from its userConfig options. */
+export type Config = {
+  trunks: string[]
+  statusField: string
+  todoStatus: string
+  doneStatus: string
+  extraField: string
+  worktreeGlob: string
+}
+
+export const DEFAULTS: Config = {
+  trunks: ['main', 'master', 'develop'],
+  statusField: 'Status',
+  todoStatus: 'Todo',
+  doneStatus: 'Done',
+  extraField: '',
+  worktreeGlob: '',
+}
+
+/** Settings from the options the engine hands `register`, defaults where unset. */
+export function configFrom(options: Readonly<Record<string, unknown>> | undefined): Config {
+  const str = (k: keyof Config, d: string) => {
+    const v = options?.[k]
+
+    return typeof v === 'string' ? v.trim() : d
+  }
+  const trunks = str('trunks', DEFAULTS.trunks.join(','))
+    .split(',')
+    .map(t => t.trim())
+    .filter(Boolean)
+
+  return {
+    trunks: trunks.length ? trunks : DEFAULTS.trunks,
+    statusField: str('statusField', DEFAULTS.statusField) || DEFAULTS.statusField,
+    todoStatus: str('todoStatus', DEFAULTS.todoStatus),
+    doneStatus: str('doneStatus', DEFAULTS.doneStatus) || DEFAULTS.doneStatus,
+    extraField: str('extraField', DEFAULTS.extraField),
+    worktreeGlob: str('worktreeGlob', DEFAULTS.worktreeGlob),
+  }
+}
+
+/** A path glob (`*`, `?`) as a pattern that finds matching paths inside a command. */
+export function globPattern(glob: string): RegExp | undefined {
+  const g = glob.trim().replace(/^\.\//, '').replace(/\/+$/, '')
+  if (!g) return undefined
+  const body = g
+    .split('')
+    .map(c => (c === '*' ? '[^/\\s\'"]+' : c === '?' ? '[^/\\s\'"]' : c.replace(/[.+^${}()|[\]\\]/g, '\\$&')))
+    .join('')
+
+  return new RegExp(`((?:[^\\s'"]*/)?${body})`, 'g')
+}
+
+/** `owner/repo#12`, `#12` (with a default repo), `12`, or an issue or PR URL. */
+export function parseRef(
+  text: string,
+  defaultRepo?: string,
+): { repo: string; number: number; isPr: boolean } | undefined {
+  const s = text.trim()
+  const url = s.match(/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)/)
+  if (url) return { repo: url[1]!, number: Number(url[3]), isPr: url[2] === 'pull' }
+  const full = s.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/)
+  if (full) return { repo: full[1]!, number: Number(full[2]), isPr: false }
+  const bare = s.match(/^#?(\d+)$/)
+  if (bare && defaultRepo) return { repo: defaultRepo, number: Number(bare[1]), isPr: false }
+
+  return undefined
+}
+
+/** `git@github.com:o/r.git` or `https://github.com/o/r` → `o/r`. */
+export function repoFromRemote(url: string): string | undefined {
+  const m = url.trim().match(/github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/)
+
+  return m ? `${m[1]}/${m[2]}` : undefined
+}
+
+/** The issue number a branch like `42-short-name` is for. */
+export function issueFromBranch(branch: string): number | undefined {
+  const m = branch.trim().match(/^(\d+)-[a-z0-9-]+$/)
+
+  return m ? Number(m[1]) : undefined
+}
+
+/** Directories a command works in: `git -C x`, `cd x`, `pushd x`, and paths matching the worktree glob. */
+export function dirsIn(text: string, worktrees?: RegExp): string[] {
+  const found = new Set<string>()
+  for (const m of text.matchAll(/(?:git\s+-C|cd|pushd)\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+    found.add(m[1]!.replace(/^["']|["']$/g, ''))
+  }
+  if (worktrees) for (const m of text.matchAll(worktrees)) found.add(m[1]!)
+
+  return [...found].filter(d => d !== '-' && !d.startsWith('$'))
+}
+
+/** The markdown body split into `### Heading` (or `##`) sections. */
+export function sections(body: string): Map<string, string> {
+  const out = new Map<string, string>()
+  let heading = ''
+  let lines: string[] = []
+  const flush = () => {
+    if (heading) out.set(heading.toLowerCase(), lines.join('\n').trim())
+  }
+  for (const line of body.split(/\r?\n/)) {
+    const h = line.match(/^#{2,4}\s+(.+?)\s*$/)
+    if (h) {
+      flush()
+      heading = h[1]!
+      lines = []
+    } else {
+      lines.push(line)
+    }
+  }
+  flush()
+
+  return out
+}
+
+export function hasAcceptanceCriteria(body: string): boolean {
+  const ac = sections(body).get('acceptance criteria')
+
+  return ac !== undefined && ac.replace(/`{3}\w*|_No response_/g, '').trim().length > 0
+}
+
+export function needsGrilling(title: string): boolean {
+  return /\[needs grilling\]/i.test(title)
+}
+
+/** Refs in a Dependencies section: `#12`, `owner/repo#12`, issue or PR URLs. */
+export function dependencyRefs(body: string, repo: string): { repo: string; number: number }[] {
+  const text = sections(body).get('dependencies') ?? ''
+  const refs = new Map<string, { repo: string; number: number }>()
+  const owner = repo.split('/')[0]
+  for (const m of text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)|(?:([\w.-]+\/)?([\w.-]+))?#(\d+)/g)) {
+    // `other-repo#12` is a sibling repo of the same owner; `#12` this repo.
+    const r = m[1] ?? (m[4] ? `${m[3] ? m[3].slice(0, -1) : owner}/${m[4]}` : repo)
+    const n = Number(m[2] ?? m[5])
+    refs.set(`${r}#${n}`, { repo: r, number: n })
+  }
+
+  return [...refs.values()].slice(0, 15)
+}
+
+const clip = (s: string, n = 140) => {
+  const one = s.replace(/\s+/g, ' ').trim()
+
+  return one.length > n ? `${one.slice(0, n - 1)}…` : one
+}
+
+/** What still needs deciding or answering, from the issue and its PR. */
+export function openQuestions(snap: Snapshot): string[] {
+  const out: string[] = []
+  if (needsGrilling(snap.title)) out.push('Marked [Needs grilling]: run grill-me before planning')
+  if (!hasAcceptanceCriteria(snap.body)) out.push('No acceptance criteria yet: run plan-ticket')
+  for (const [heading, text] of sections(snap.body)) {
+    if (!/question|unresolved|undecided|\btbd\b|to decide/.test(heading)) continue
+    for (const line of text.split('\n')) {
+      const item = line.replace(/^\s*(?:[-*+]|\d+\.)\s+(?:\[ \]\s+)?/, '').trim()
+      if (item && item !== '_No response_' && !/^\[x\]/i.test(item)) out.push(clip(item))
+    }
+  }
+  for (const m of snap.body.matchAll(/^\s*[-*]\s+\[ \]\s+(.+)$/gm)) {
+    const item = `To do: ${clip(m[1]!)}`
+    if (!out.some(q => q.endsWith(clip(m[1]!)))) out.push(item)
+  }
+  for (const m of snap.body.matchAll(/^.*\b(TBD|TODO)\b.*$/gm)) {
+    const line = clip(m[0].replace(/^\s*[-*]\s+/, ''))
+    if (!out.some(q => q.includes(line))) out.push(line)
+  }
+
+  return out.slice(0, 20)
+}
+
+const isClosed = (state: string) => state === 'CLOSED' || state === 'MERGED'
+
+/** The lifecycle from ticket to merge, step by step, as far as GitHub and the checkout show it. */
+export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEFAULTS): Stage[] {
+  const pr = snap.pr
+  const hasAC = hasAcceptanceCriteria(snap.body)
+  const grill = needsGrilling(snap.title)
+  const branch = pr?.head ?? target?.branch
+  const reviewCurrent = !!pr && snap.reviewedSha === pr.headSha
+  const reviewStale = !!pr && !!snap.reviewedSha && !reviewCurrent
+  const merged = pr?.state === 'MERGED'
+  const onBoard = snap.board !== undefined
+  const boardDone = !onBoard || snap.board?.status === cfg.doneStatus
+
+  type Row = { label: string; done: boolean; warn?: string; note?: string; skip?: boolean }
+  const rows: Row[] = [
+    {
+      label: 'Ticket ready',
+      done: hasAC && !grill,
+      note: grill ? 'needs grilling' : hasAC ? 'acceptance criteria present' : 'no acceptance criteria',
+      warn:
+        onBoard && hasAC && !!cfg.todoStatus && snap.board?.status === cfg.todoStatus && (pr || branch)
+          ? `work started but the board still says ${cfg.todoStatus}`
+          : undefined,
+    },
+    {
+      label: 'Branch / worktree',
+      done: !!branch || !!snap.worktree,
+      note: [branch, snap.worktree ? `in ${snap.worktree}` : undefined].filter(Boolean).join(' '),
+    },
+    {
+      label: 'Tests, build, verify',
+      done: !!pr,
+      warn: pr && !pr.hasTesting ? 'PR has no Testing section' : undefined,
+      note: pr ? undefined : branch ? 'in progress on the branch' : undefined,
+    },
+    {
+      label: 'Draft PR',
+      done: !!pr,
+      note: pr ? `#${pr.number} into ${pr.base}` : undefined,
+      warn: pr && !pr.closesIssue ? `body doesn't say Closes #${snap.number}` : undefined,
+    },
+    {
+      label: 'Independent review',
+      done: reviewCurrent || merged,
+      warn: reviewStale && !merged ? 'new commits since the last review' : undefined,
+      note: reviewCurrent ? `covers ${pr?.headSha.slice(0, 7)}` : undefined,
+    },
+    {
+      label: 'Marked ready',
+      done: !!pr && !pr.isDraft,
+      warn: pr && !pr.isDraft && !reviewCurrent && !merged ? 'ready without a review of the head' : undefined,
+    },
+    {
+      label: 'Worktree released',
+      done: snap.worktree === null && !!pr,
+      skip: snap.worktree === undefined,
+      note: snap.worktree ? `${snap.worktree} still holds it` : undefined,
+    },
+    { label: 'Merged (your call)', done: merged, note: merged ? undefined : pr?.state === 'CLOSED' ? 'PR closed unmerged' : undefined },
+    {
+      label: 'Follow-up',
+      done: merged && isClosed(snap.state) && boardDone,
+      note: merged
+        ? [!isClosed(snap.state) && 'issue still open', !boardDone && `board says ${snap.board?.status ?? 'nothing'}`]
+            .filter(Boolean)
+            .join(', ') || undefined
+        : undefined,
+    },
+  ]
+
+  let seenCurrent = false
+
+  return rows.map(r => {
+    if (r.skip) return { label: r.label, state: 'skip', note: r.note }
+    if (r.done) return { label: r.label, state: r.warn ? 'warn' : 'done', note: r.warn ?? r.note }
+    if (!seenCurrent) {
+      seenCurrent = true
+
+      return { label: r.label, state: 'current', note: r.warn ?? r.note }
+    }
+
+    return { label: r.label, state: r.warn ? 'warn' : 'todo', note: r.warn ?? r.note }
+  })
+}
+
+/** Each condition for handing the PR over to be merged; ok null means not applicable or unknown. */
+export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 'ready' | 'blocked' | 'none' | 'merged'; checks: Check[] } {
+  const pr = snap.pr
+  if (!pr) return { verdict: 'none', checks: [] }
+  if (pr.state === 'MERGED') return { verdict: 'merged', checks: [] }
+
+  const checks: Check[] = [
+    { label: 'PR open', ok: pr.state === 'OPEN', note: pr.state === 'OPEN' ? undefined : pr.state.toLowerCase() },
+    { label: 'Out of draft', ok: !pr.isDraft },
+    {
+      label: 'Independent review of the head',
+      ok: snap.reviewedSha === pr.headSha,
+      note: snap.reviewedSha
+        ? snap.reviewedSha === pr.headSha
+          ? undefined
+          : `reviewed ${snap.reviewedSha.slice(0, 7)}, head is ${pr.headSha.slice(0, 7)}`
+        : 'none recorded',
+    },
+    {
+      label: 'CI checks',
+      ok: pr.checks === null ? null : pr.checks === 'SUCCESS',
+      note:
+        pr.checks === null
+          ? 'no checks on this repo'
+          : pr.failing.length
+            ? `failing: ${pr.failing.join(', ')}`
+            : pr.pending.length
+              ? `running: ${pr.pending.join(', ')}`
+              : pr.checks.toLowerCase(),
+    },
+    {
+      label: 'No conflicts',
+      ok: pr.mergeable === 'UNKNOWN' ? null : pr.mergeable === 'MERGEABLE',
+      note: pr.mergeable === 'UNKNOWN' ? 'GitHub is still working it out' : pr.mergeable === 'CONFLICTING' ? 'conflicts with base' : undefined,
+    },
+    {
+      label: 'Up to date with base',
+      ok: pr.mergeState === 'BEHIND' ? false : pr.mergeState === 'UNKNOWN' ? null : true,
+      note: pr.mergeState === 'BEHIND' ? `behind ${pr.base}` : pr.mergeState === 'BLOCKED' ? 'branch protection blocks it' : undefined,
+    },
+    {
+      label: 'Review threads resolved',
+      ok: pr.unresolved.length === 0,
+      note: pr.unresolved.length ? `${pr.unresolved.length} open` : undefined,
+    },
+    {
+      label: 'Testing section in the PR',
+      ok: pr.hasTesting,
+    },
+  ]
+  if (pr.reviewDecision === 'CHANGES_REQUESTED') checks.push({ label: 'No changes requested', ok: false })
+  if (pr.below) {
+    checks.push({
+      label: `Stacked on #${pr.below.number}`,
+      ok: pr.below.state === 'MERGED',
+      note: pr.below.state === 'MERGED' ? 'merged' : 'merge the PR below first',
+    })
+  } else if (!cfg.trunks.includes(pr.base)) {
+    checks.push({ label: `Base is ${pr.base}`, ok: null, note: `not ${cfg.trunks.join(' or ')}` })
+  }
+  const openBlockers = snap.blockedBy.filter(r => !isClosed(r.state))
+  if (snap.blockedBy.length) {
+    checks.push({
+      label: 'Not blocked by open issues',
+      ok: openBlockers.length === 0,
+      note: openBlockers.length ? openBlockers.map(r => `#${r.number}`).join(', ') : undefined,
+    })
+  }
+
+  return { verdict: checks.every(c => c.ok !== false) ? 'ready' : 'blocked', checks }
+}
+
+/** One short line for the status bar. */
+export function statusLine(snap: Snapshot, target?: Target | null, cfg: Config = DEFAULTS): string {
+  const st = stages(snap, target, cfg)
+  const current = st.find(s => s.state === 'current')
+  const merge = mergeChecks(snap, cfg)
+  const tail =
+    merge.verdict === 'ready'
+      ? 'ready to merge'
+      : merge.verdict === 'merged'
+        ? 'merged'
+        : current
+          ? current.label.toLowerCase()
+          : 'done'
+
+  return `#${snap.number} · ${tail}`
+}

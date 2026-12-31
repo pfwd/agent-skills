@@ -1,0 +1,11 @@
+{
+  "name": "agent-skills",
+  "owner": { "name": "pfwd" },
+  "plugins": [
+    {
+      "name": "issue-factory",
+      "source": "./plugins/issue-factory",
+      "description": "A pane showing the GitHub issue and PR you're working on: its stage from ticket to merge, open questions, dependencies and whether it's ready to merge"
+    }
+  ]
+}

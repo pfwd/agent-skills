@@ -1,0 +1,46 @@
+{
+  "name": "issue-factory",
+  "version": "0.1.0",
+  "description": "A pane showing the GitHub issue and PR you're working on: its stage from ticket to merge, open questions, dependencies and whether it's ready to merge",
+  "author": { "name": "pfwd" },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "trunks": {
+      "type": "string",
+      "title": "Trunk branches",
+      "description": "Comma-separated branches a PR normally targets. A PR into any other branch counts as stacked on the PR for that branch.",
+      "default": "main,master,develop"
+    },
+    "statusField": {
+      "type": "string",
+      "title": "Project status field",
+      "description": "The GitHub Projects single-select field that holds an issue's status.",
+      "default": "Status"
+    },
+    "todoStatus": {
+      "type": "string",
+      "title": "Not-started status",
+      "description": "The status value an issue has before work starts. The pane warns when work has started but the status still says this.",
+      "default": "Todo"
+    },
+    "doneStatus": {
+      "type": "string",
+      "title": "Done status",
+      "description": "The status value an issue should have once its PR has merged.",
+      "default": "Done"
+    },
+    "extraField": {
+      "type": "string",
+      "title": "Extra project field",
+      "description": "Another GitHub Projects single-select field to show beside the status, such as a milestone or iteration. Empty shows none.",
+      "default": ""
+    },
+    "worktreeGlob": {
+      "type": "string",
+      "title": "Worktree folders",
+      "description": "A glob, relative to the session's folder, matching the git worktrees feature work happens in (for example worktrees/*). The pane then shows which one holds the branch and whether it has been released. Empty skips that stage.",
+      "default": ""
+    }
+  }
+}
