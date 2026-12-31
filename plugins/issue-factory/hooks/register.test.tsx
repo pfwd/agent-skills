@@ -543,3 +543,32 @@ test('a review that fails to save is reported and never stands over the store', 
   expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 0000000, head is abcdef1')
   await ui.unmount()
 })
+
+test('a refresh that saw a review whose save then failed is corrected', async ($, on) => {
+  fakeHost(on)
+  const clock = mock.clock(on)
+  const kept = new Map<string, unknown>([['reviewed:o/app#51', { sha: '0000000aaaaaaa', isClean: true }]])
+  const hold = { isOn: false, isStarted: false }
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', async () => {
+    if (hold.isOn) {
+      hold.isStarted = true
+      await clock.sleep(1_000)
+    }
+    throw new Error('disk full')
+  })
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  hold.isOn = true
+  const marking = $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  for (let i = 0; i < 50 && !hold.isStarted; i++) await clock.settle()
+  hold.isOn = false
+  // This refresh sees the review while it is being written, and draws it.
+  await $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+  await clock.advance(2_000)
+  expect(JSON.stringify(await marking)).toContain("Couldn't save the review")
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 0000000, head is abcdef1')
+  await ui.unmount()
+})
