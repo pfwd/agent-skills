@@ -13,6 +13,8 @@ export type Config = {
   doneStatus: string
   extraField: string
   worktreeGlob: string
+  /** Title markers saying the issue isn't ready to plan yet, e.g. `[Needs decision]`. */
+  holdMarkers: string[]
 }
 
 export const DEFAULTS: Config = {
@@ -22,6 +24,7 @@ export const DEFAULTS: Config = {
   doneStatus: 'Done',
   extraField: '',
   worktreeGlob: '',
+  holdMarkers: [],
 }
 
 /** Settings from the options the engine hands `register`, defaults where unset. */
@@ -43,6 +46,10 @@ export function configFrom(options: Readonly<Record<string, unknown>> | undefine
     doneStatus: str('doneStatus', DEFAULTS.doneStatus) || DEFAULTS.doneStatus,
     extraField: str('extraField', DEFAULTS.extraField),
     worktreeGlob: str('worktreeGlob', DEFAULTS.worktreeGlob),
+    holdMarkers: str('holdMarkers', '')
+      .split(',')
+      .map(m => m.trim())
+      .filter(Boolean),
   }
 }
 
@@ -128,8 +135,11 @@ export function hasAcceptanceCriteria(body: string): boolean {
   return ac !== undefined && ac.replace(/`{3}\w*|_No response_/g, '').trim().length > 0
 }
 
-export function needsGrilling(title: string): boolean {
-  return /\[needs grilling\]/i.test(title)
+/** The first hold marker the title carries, matched without regard to case. */
+export function holdMarker(title: string, markers: readonly string[]): string | undefined {
+  const t = title.toLowerCase()
+
+  return markers.find(m => t.includes(m.toLowerCase()))
 }
 
 /** Refs in a Dependencies section: `#12`, `owner/repo#12`, issue or PR URLs. */
@@ -154,9 +164,10 @@ const clip = (s: string, n = 140) => {
 }
 
 /** What still needs deciding or answering, from the issue and its PR. */
-export function openQuestions(snap: Snapshot): string[] {
+export function openQuestions(snap: Snapshot, cfg: Config = DEFAULTS): string[] {
   const out: string[] = []
-  if (needsGrilling(snap.title)) out.push('Marked [Needs grilling]: run grill-me before planning')
+  const held = holdMarker(snap.title, cfg.holdMarkers)
+  if (held) out.push(`Title says ${held}: settle the open decisions before planning`)
   if (!hasAcceptanceCriteria(snap.body)) out.push('No acceptance criteria yet: run plan-ticket')
   for (const [heading, text] of sections(snap.body)) {
     if (!/question|unresolved|undecided|\btbd\b|to decide/.test(heading)) continue
@@ -183,9 +194,11 @@ const isClosed = (state: string) => state === 'CLOSED' || state === 'MERGED'
 export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEFAULTS): Stage[] {
   const pr = snap.pr
   const hasAC = hasAcceptanceCriteria(snap.body)
-  const grill = needsGrilling(snap.title)
+  const held = holdMarker(snap.title, cfg.holdMarkers)
   const branch = pr?.head ?? target?.branch
   const reviewCurrent = !!pr && snap.reviewedSha === pr.headSha
+  // A review that raised findings covers the head but hasn't passed until they're triaged.
+  const reviewPassed = reviewCurrent && snap.reviewClean !== false
   const reviewStale = !!pr && !!snap.reviewedSha && !reviewCurrent
   const merged = pr?.state === 'MERGED'
   const onBoard = snap.board !== undefined
@@ -195,8 +208,8 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
   const rows: Row[] = [
     {
       label: 'Ticket ready',
-      done: hasAC && !grill,
-      note: grill ? 'needs grilling' : hasAC ? 'acceptance criteria present' : 'no acceptance criteria',
+      done: hasAC && !held,
+      note: held ? `title says ${held}` : hasAC ? 'acceptance criteria present' : 'no acceptance criteria',
       warn:
         onBoard && hasAC && !!cfg.todoStatus && snap.board?.status === cfg.todoStatus && (pr || branch)
           ? `work started but the board still says ${cfg.todoStatus}`
@@ -221,14 +234,20 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
     },
     {
       label: 'Independent review',
-      done: reviewCurrent || merged,
-      warn: reviewStale && !merged ? 'new commits since the last review' : undefined,
+      done: reviewPassed || merged,
+      warn: merged
+        ? undefined
+        : reviewStale
+          ? 'new commits since the last review'
+          : reviewCurrent && !reviewPassed
+            ? 'the review raised findings: triage them, then /factory reviewed'
+            : undefined,
       note: reviewCurrent ? `covers ${pr?.headSha.slice(0, 7)}` : undefined,
     },
     {
       label: 'Marked ready',
       done: !!pr && !pr.isDraft,
-      warn: pr && !pr.isDraft && !reviewCurrent && !merged ? 'ready without a review of the head' : undefined,
+      warn: pr && !pr.isDraft && !reviewPassed && !merged ? 'ready without a passed review of the head' : undefined,
     },
     {
       label: 'Worktree released',
@@ -236,7 +255,7 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
       skip: snap.worktree === undefined,
       note: snap.worktree ? `${snap.worktree} still holds it` : undefined,
     },
-    { label: 'Merged (your call)', done: merged, note: merged ? undefined : pr?.state === 'CLOSED' ? 'PR closed unmerged' : undefined },
+    { label: 'Merged', done: merged, note: merged ? undefined : pr?.state === 'CLOSED' ? 'PR closed unmerged' : undefined },
     {
       label: 'Follow-up',
       done: merged && isClosed(snap.state) && boardDone,
@@ -274,10 +293,12 @@ export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 
     { label: 'Out of draft', ok: !pr.isDraft },
     {
       label: 'Independent review of the head',
-      ok: snap.reviewedSha === pr.headSha,
+      ok: snap.reviewedSha === pr.headSha && snap.reviewClean !== false,
       note: snap.reviewedSha
         ? snap.reviewedSha === pr.headSha
-          ? undefined
+          ? snap.reviewClean === false
+            ? 'it raised findings still to triage'
+            : undefined
           : `reviewed ${snap.reviewedSha.slice(0, 7)}, head is ${pr.headSha.slice(0, 7)}`
         : 'none recorded',
     },
@@ -301,7 +322,13 @@ export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 
     {
       label: 'Up to date with base',
       ok: pr.mergeState === 'BEHIND' ? false : pr.mergeState === 'UNKNOWN' ? null : true,
-      note: pr.mergeState === 'BEHIND' ? `behind ${pr.base}` : pr.mergeState === 'BLOCKED' ? 'branch protection blocks it' : undefined,
+      note: pr.mergeState === 'BEHIND' ? `behind ${pr.base}` : undefined,
+    },
+    {
+      // GitHub's own word on whether the branch's protection rules let it merge.
+      label: 'Branch protection satisfied',
+      ok: pr.mergeState === 'BLOCKED' ? false : pr.mergeState === 'UNKNOWN' ? null : true,
+      note: pr.mergeState === 'BLOCKED' ? 'GitHub blocks the merge (required reviews or checks)' : undefined,
     },
     {
       label: 'Review threads resolved',
@@ -314,6 +341,7 @@ export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 
     },
   ]
   if (pr.reviewDecision === 'CHANGES_REQUESTED') checks.push({ label: 'No changes requested', ok: false })
+  if (pr.reviewDecision === 'REVIEW_REQUIRED') checks.push({ label: 'Required approvals', ok: false, note: 'an approving review is required' })
   if (pr.below) {
     checks.push({
       label: `Stacked on #${pr.below.number}`,

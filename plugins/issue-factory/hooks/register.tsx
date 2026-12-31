@@ -18,6 +18,26 @@ const statusRef = { plugin: 'issue-factory', key: 'status' } as const
 
 const reviewedKey = (repo: string, pr: number) => `reviewed:${repo}#${pr}`
 
+/** A stored review: the head it covered, and whether it raised findings still to triage. */
+type Review = { sha: string; isClean: boolean }
+
+function readReview(stored: unknown): Review | undefined {
+  // An earlier version stored the bare commit id of a review.
+  if (typeof stored === 'string') return { sha: stored, isClean: true }
+  if (stored && typeof stored === 'object' && typeof (stored as Review).sha === 'string') {
+    return { sha: (stored as Review).sha, isClean: (stored as Review).isClean !== false }
+  }
+
+  return undefined
+}
+
+/** Whether a reviewer's report raised nothing: its Findings section says "No findings". */
+export function reportIsClean(text: string): boolean {
+  const findings = text.split(/^#{1,3}\s*Findings\s*$/im)[1]
+
+  return findings !== undefined && /^\s*No findings\b/i.test(findings)
+}
+
 // Module variables start over at a reload; nothing drawn depends on them.
 let inFlight: Promise<void> | undefined
 const dirCache = new Map<string, string>()
@@ -80,8 +100,8 @@ async function refresh($: EngineInterface): Promise<void> {
         let snap = await fetchSnapshot(runner($), target, cwd, cfg)
         if (latest && !sameIssue(target, latest)) continue
         if (snap.pr) {
-          const sha = (await $.store.get(reviewedKey(snap.repo, snap.pr.number))) as string | undefined
-          if (sha) snap = { ...snap, reviewedSha: sha }
+          const review = readReview(await $.store.get(reviewedKey(snap.repo, snap.pr.number)))
+          if (review) snap = { ...snap, reviewedSha: review.sha, reviewClean: review.isClean }
         }
         await writeSnap($, () => snap)
         await setStatus($, false)
@@ -128,20 +148,29 @@ async function followDir($: EngineInterface, dir: string) {
 }
 
 /** Records that a review covered `sha` of a PR, and shows it if the pane follows that PR. */
-async function recordReview($: EngineInterface, repo: string, pr: number, sha: string) {
-  await $.store.set(reviewedKey(repo, pr), sha)
-  await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha } : s))
+async function recordReview($: EngineInterface, repo: string, pr: number, sha: string, isClean: boolean) {
+  const review: Review = { sha, isClean }
+  await $.store.set(reviewedKey(repo, pr), review)
+  await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha, reviewClean: isClean } : s))
   const fresh = await currentSnap($)
   if (fresh) $.ui.status(statusLine(fresh, await currentTarget($), cfg))
 }
 
+/**
+ * Records a review the developer vouches for, findings triaged. It covers the head the pane
+ * showed (or `sha`), never one fetched now: a commit pushed since was not reviewed.
+ */
 async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
-  await refresh($)
-  const snap = await currentSnap($)
+  let snap = await currentSnap($)
+  if (!snap?.pr) {
+    await refresh($)
+    snap = await currentSnap($)
+  }
   if (!snap?.pr) return 'No PR found for the issue the pane follows.'
-  const head = snap.pr.headSha
-  const covered = !sha || head.startsWith(sha) ? head : sha
-  await recordReview($, snap.repo, snap.pr.number, covered)
+  const shown = snap.pr.headSha
+  const covered = !sha || shown.startsWith(sha) ? shown : sha
+  await recordReview($, snap.repo, snap.pr.number, covered, true)
+  void refresh($)
 
   return `Recorded an independent review of ${snap.repo}#${snap.pr.number} at ${covered.slice(0, 7)}.`
 }
@@ -260,7 +289,7 @@ export const register: Register = (on, options) => {
     const briefed = reviewing.get(e.agentId)
     if (briefed) {
       reviewing.delete(e.agentId)
-      if (e.status === 'completed') await recordReview($, briefed.repo, briefed.pr, briefed.sha)
+      if (e.status === 'completed') await recordReview($, briefed.repo, briefed.pr, briefed.sha, reportIsClean(e.text))
     }
 
     return reported
@@ -296,7 +325,7 @@ export const register: Register = (on, options) => {
 
     const st = stages(snap, target, cfg)
     const merge = mergeChecks(snap, cfg)
-    const questions = openQuestions(snap)
+    const questions = openQuestions(snap, cfg)
     const pr = snap.pr
     const current = st.find(s => s.state === 'current')
     const verdict =
@@ -433,8 +462,8 @@ export const register: Register = (on, options) => {
 
         <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
           <Button key="refresh" label={status?.isLoading ? 'Refreshing…' : 'Refresh'} onPress={() => refresh($)} />
-          {pr && snap.reviewedSha !== pr.headSha && pr.state === 'OPEN' ? (
-            <Button key="reviewed" label="Mark head reviewed" onPress={() => markReviewed($).then(() => undefined)} />
+          {pr && (snap.reviewedSha !== pr.headSha || snap.reviewClean === false) && pr.state === 'OPEN' ? (
+            <Button key="reviewed" label={`Mark ${pr.headSha.slice(0, 7)} reviewed`} onPress={() => markReviewed($, pr.headSha).then(() => undefined)} />
           ) : null}
           <Link key="issue" href={snap.url} label="Issue" />
           {pr ? <Link key="pr" href={pr.url} label="PR" /> : null}

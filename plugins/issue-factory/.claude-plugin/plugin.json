@@ -41,6 +41,12 @@
       "title": "Worktree folders",
       "description": "A glob, relative to the session's folder, matching the git worktrees feature work happens in (for example worktrees/*). The pane then shows which one holds the branch and whether it has been released. Empty skips that stage.",
       "default": ""
+    },
+    "holdMarkers": {
+      "type": "string",
+      "title": "Hold markers",
+      "description": "Comma-separated title markers meaning the issue still has decisions to settle before it can be planned, such as [Needs decision]. The ticket stage stays open while the title carries one. Empty uses none.",
+      "default": ""
     }
   }
 }

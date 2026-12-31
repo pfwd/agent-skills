@@ -70,6 +70,8 @@ export type Snapshot = {
   worktree?: string | null
   /** The PR head an independent review last covered. */
   reviewedSha?: string
+  /** False when that review raised findings not yet triaged (`/factory reviewed` clears it). */
+  reviewClean?: boolean
   fetchedAt: number
 }
 

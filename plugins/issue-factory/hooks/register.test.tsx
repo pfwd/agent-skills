@@ -1,7 +1,9 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { configFrom, dependencyRefs, dirsIn, globPattern, openQuestions, parseRef, stages } from './model'
+import { configFrom, dependencyRefs, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, stages } from './model'
+import { reportIsClean } from './register'
+import type { Snapshot } from '../types'
 
 const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
 
@@ -47,7 +49,7 @@ const PR = {
   body: 'Closes #42\n\n## Testing\n\nall green',
   baseRefName: 'develop',
   headRefName: '42-csv-export',
-  headRefOid: 'abcdef1234567890',
+  headRefOid: 'abcdef1234567890' as string,
   mergeable: 'MERGEABLE',
   mergeStateStatus: 'CLEAN',
   reviewDecision: null,
@@ -264,6 +266,88 @@ test('a reviewer subagent records its review when it reports, not when it starts
 
   await $.agent.spawn({ tool_use_id: 't1', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' } as const, parentModel: 'm', background: true, fork: false, prompt: 'You are reviewing a code change you have never seen before. Diff range: a...b (head commit abcdef1)' })
   expect(await review()).not.toContain('covers')
-  await $.agent.report({ agentId: 'r1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '' })
+  await $.agent.report({ agentId: 'r1', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '## Findings\nNo findings' })
   expect(await review()).toContain('covers abcdef1')
+})
+
+/** A PR that passes every check, to take one condition away at a time. */
+const READY: Snapshot = {
+  repo: 'o/app', number: 42, title: 'x', url: '', state: 'OPEN', body: BODY, labels: [], assignees: [],
+  subIssues: [], blockedBy: [], blocking: [], mentioned: [], fetchedAt: 0, reviewedSha: 'h1',
+  pr: { number: 51, title: '', url: '', state: 'OPEN', isDraft: false, base: 'main', head: '42-x', headSha: 'h1', mergeable: 'MERGEABLE', mergeState: 'CLEAN', reviewDecision: 'APPROVED', checks: 'SUCCESS', failing: [], pending: [], unresolved: [], hasTesting: true, closesIssue: true, above: [] },
+}
+const withPr = (pr: Partial<NonNullable<Snapshot['pr']>>, snap: Partial<Snapshot> = {}): Snapshot => ({ ...READY, ...snap, pr: { ...READY.pr!, ...pr } })
+
+test('the merge verdict is ready only when every condition holds', () => {
+  expect(mergeChecks(READY).verdict).toBe('ready')
+  expect(mergeChecks(withPr({ checks: null, mergeable: 'UNKNOWN', reviewDecision: null })).verdict).toBe('ready')
+  const blocked: [string, Snapshot][] = [
+    ['branch protection', withPr({ mergeState: 'BLOCKED' })],
+    ['an approval required', withPr({ reviewDecision: 'REVIEW_REQUIRED' })],
+    ['changes requested', withPr({ reviewDecision: 'CHANGES_REQUESTED' })],
+    ['a draft', withPr({ isDraft: true })],
+    ['failing checks', withPr({ checks: 'FAILURE', failing: ['lint'] })],
+    ['conflicts', withPr({ mergeable: 'CONFLICTING' })],
+    ['behind its base', withPr({ mergeState: 'BEHIND' })],
+    ['an open thread', withPr({ unresolved: [{ path: 'a', author: 'b', text: 'c' }] })],
+    ['a review of an older head', withPr({}, { reviewedSha: 'h0' })],
+    ['a review with findings to triage', withPr({}, { reviewClean: false })],
+    ['no review', withPr({}, { reviewedSha: undefined })],
+    ['an unmerged PR below', withPr({ base: '41-y', below: { repo: 'o/app', number: 50, title: '', state: 'OPEN', isPr: true } })],
+    ['an open blocker', withPr({}, { blockedBy: [{ repo: 'o/app', number: 40, title: '', state: 'OPEN', isPr: false }] })],
+  ]
+  for (const [why, snap] of blocked) expect([why, mergeChecks(snap).verdict]).toEqual([why, 'blocked'])
+})
+
+test('a reviewer report passes only when its Findings say No findings', () => {
+  expect(reportIsClean('## Acceptance criteria\n| a |\n\n## Findings\nNo findings')).toBe(true)
+  expect(reportIsClean('## Findings\n### F1: a bug\n- Severity: blocker')).toBe(false)
+  expect(reportIsClean('All done, No findings here')).toBe(false)
+})
+
+test('hold markers come from the settings, not the plugin', () => {
+  const held = { ...READY, title: '[Needs decision] Export' }
+  expect(stages(held)[0]?.state).toBe('done')
+  const cfg = configFrom({ holdMarkers: '[needs decision]' })
+  expect(stages(held, null, cfg)[0]).toEqual({ label: 'Ticket ready', state: 'current', note: 'title says [needs decision]' })
+  expect(openQuestions(held, cfg)[0]).toContain('[needs decision]')
+})
+
+test('a review that raised findings stays to triage until confirmed', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  mock.clock(on)
+  on('agent.spawn', () => ({ model: 'm', agentId: 'r2' }))
+  on('agent.report', () => ({ text: 'done' }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await $.agent.spawn({ tool_use_id: 't2', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: true, fork: false, prompt: 'You are reviewing a code change you have never seen before. (head commit abcdef1)' })
+  await $.agent.report({ agentId: 'r2', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '## Findings\n### F1: a blocker' })
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review —/ }))?.text).toContain('raised findings')
+  await ui.unmount()
+  await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
+  await ui.unmount()
+})
+
+test('marking reviewed covers the head the pane showed, not one pushed since', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  PR.headRefOid = '9999999aaaaaaa'
+  try {
+    await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+    await clock.settle()
+    await $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('new commits since the last review')
+    expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed abcdef1, head is 9999999')
+    await ui.unmount()
+  } finally {
+    PR.headRefOid = 'abcdef1234567890'
+  }
 })
