@@ -600,3 +600,38 @@ test('two overlapping saves that both fail leave the stored review showing', asy
   expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed 0000000, head is abcdef1')
   await ui.unmount()
 })
+
+test('a slow save that succeeds after a newer one failed still shows', async ($, on) => {
+  fakeHost(on)
+  const clock = mock.clock(on)
+  const kept = new Map<string, unknown>([['reviewed:o/app#51', { sha: '0000000aaaaaaa', isClean: true }]])
+  let calls = 0
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', async (_, e) => {
+    calls++
+    if (calls === 1) {
+      // The reviewer's save is slow, and succeeds.
+      await clock.sleep(3_000)
+      kept.set(e.key, e.value)
+
+      return { value: undefined }
+    }
+    throw new Error('disk full')
+  })
+  on('agent.spawn', () => ({ model: 'm', agentId: 'r4' }))
+  on('agent.report', () => ({ text: 'done' }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  await $.agent.spawn({ tool_use_id: 't4', subagentType: 'general-purpose', description: 'review', provider: { plugin: 'engine', tier: 'core' }, parentModel: 'm', background: true, fork: false, prompt: 'You are reviewing a code change you have never seen before. (head commit abcdef1)' })
+  const reporting = $.agent.report({ agentId: 'r4', subagentType: 'general-purpose', provider: { plugin: 'engine', tier: 'core' }, status: 'completed', text: '## Findings\nNo findings' })
+  await clock.settle()
+  // A newer, hand-made mark of another commit fails while the reviewer's save is still under way.
+  expect(JSON.stringify(await $.command.run({ ...RUN, command: 'factory', args: 'reviewed 1234567' }))).toContain("Couldn't save the review")
+  await clock.advance(5_000)
+  await reporting
+  await clock.settle()
+  expect(kept.get('reviewed:o/app#51')).toEqual({ sha: 'abcdef1234567890', isClean: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
+  await ui.unmount()
+})
