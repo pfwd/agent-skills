@@ -66,7 +66,7 @@ async function writeSnap($: EngineInterface, fn: (s: Snapshot | null) => Snapsho
  * the store only in a refresh that began before it was written (whose read may predate it);
  * any later refresh reads the store, so a newer review written elsewhere shows.
  */
-const recorded = new Map<string, { review: Review; seq: number }>()
+const recorded = new Map<string, { review: Review; seq: number; isWriting: boolean }>()
 let seq = 0
 /** Review subagents still running, by agent id: the PR head each was briefed on. */
 const reviewing = new Map<string, { repo: string; pr: number; sha: string }>()
@@ -112,7 +112,8 @@ async function refresh($: EngineInterface): Promise<void> {
           const key = reviewedKey(snap.repo, snap.pr.number)
           const stored = readReview(await $.store.get(key))
           const mine = recorded.get(key)
-          const isNewer = mine !== undefined && mine.seq > startedAt
+          // While the write is under way the store may not hold it yet, whenever the refresh began.
+          const isNewer = mine !== undefined && (mine.isWriting || mine.seq > startedAt)
           if (mine && !isNewer) recorded.delete(key)
           const review = isNewer ? mine.review : (stored ?? mine?.review)
           if (review) snap = { ...snap, reviewedSha: review.sha, reviewClean: review.isClean }
@@ -164,8 +165,13 @@ async function followDir($: EngineInterface, dir: string) {
 /** Records that a review covered `sha` of a PR, and shows it if the pane follows that PR. */
 async function recordReview($: EngineInterface, repo: string, pr: number, sha: string, isClean: boolean) {
   const review: Review = { sha, isClean }
-  recorded.set(reviewedKey(repo, pr), { review, seq: ++seq })
-  await $.store.set(reviewedKey(repo, pr), review)
+  const key = reviewedKey(repo, pr)
+  const entry = { review, seq: ++seq, isWriting: true }
+  recorded.set(key, entry)
+  await $.store.set(key, review)
+  // Numbered once written: a refresh that starts from now on reads it from the store.
+  entry.seq = ++seq
+  entry.isWriting = false
   await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha, reviewClean: isClean } : s))
   const fresh = await currentSnap($)
   if (fresh) $.ui.status(statusLine(fresh, await currentTarget($), cfg))

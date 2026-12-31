@@ -483,3 +483,39 @@ test('a review recorded during a refresh survives that refresh', async ($, on) =
   expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
   await ui.unmount()
 })
+
+test('a refresh that starts while a review is being stored keeps it', async ($, on) => {
+  const clock = mock.clock(on)
+  fakeHost(on)
+  // An older review is stored already: the new one must not lose to it.
+  const kept = new Map<string, unknown>([['reviewed:o/app#51', { sha: '0000000aaaaaaa', isClean: true }]])
+  const hold = { isOn: false, isStarted: false }
+  on('store.get', (_, e) => ({ value: kept.get(e.key) }))
+  on('store.set', async (_, e) => {
+    if (hold.isOn) {
+      hold.isStarted = true
+      await clock.sleep(1_000)
+    }
+    kept.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  hold.isOn = true
+  const marking = $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  for (let i = 0; i < 50 && !hold.isStarted; i++) await clock.settle()
+  expect(hold.isStarted).toBe(true)
+  hold.isOn = false
+  // This refresh reads the store before the write lands.
+  await $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+  // While the write is still under way, the pane shows the new review, not the stored one.
+  const during = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await during.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
+  await during.unmount()
+  await clock.advance(2_000)
+  await marking
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
+  await ui.unmount()
+})
