@@ -61,6 +61,8 @@ async function writeSnap($: EngineInterface, fn: (s: Snapshot | null) => Snapsho
   latestSnap = value
   await update($, snapAtom, () => value)
 }
+/** Reviews recorded by this copy, by store key: they win over a store read a refresh made before them. */
+const recorded = new Map<string, Review>()
 /** Review subagents still running, by agent id: the PR head each was briefed on. */
 const reviewing = new Map<string, { repo: string; pr: number; sha: string }>()
 
@@ -100,7 +102,9 @@ async function refresh($: EngineInterface): Promise<void> {
         let snap = await fetchSnapshot(runner($), target, cwd, cfg)
         if (latest && !sameIssue(target, latest)) continue
         if (snap.pr) {
-          const review = readReview(await $.store.get(reviewedKey(snap.repo, snap.pr.number)))
+          const key = reviewedKey(snap.repo, snap.pr.number)
+          const stored = readReview(await $.store.get(key))
+          const review = recorded.get(key) ?? stored
           if (review) snap = { ...snap, reviewedSha: review.sha, reviewClean: review.isClean }
         }
         await writeSnap($, () => snap)
@@ -150,6 +154,7 @@ async function followDir($: EngineInterface, dir: string) {
 /** Records that a review covered `sha` of a PR, and shows it if the pane follows that PR. */
 async function recordReview($: EngineInterface, repo: string, pr: number, sha: string, isClean: boolean) {
   const review: Review = { sha, isClean }
+  recorded.set(reviewedKey(repo, pr), review)
   await $.store.set(reviewedKey(repo, pr), review)
   await writeSnap($, s => (s?.pr && s.repo === repo && s.pr.number === pr ? { ...s, reviewedSha: sha, reviewClean: isClean } : s))
   const fresh = await currentSnap($)
@@ -163,12 +168,14 @@ async function recordReview($: EngineInterface, repo: string, pr: number, sha: s
 async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
   let snap = await currentSnap($)
   if (!snap?.pr) {
+    // The pane showed no head, so one fetched now can be vouched for only by naming it.
+    if (!sha) return 'The pane shows no PR yet: check its head, then run /factory reviewed <commit>.'
     await refresh($)
     snap = await currentSnap($)
   }
   if (!snap?.pr) return 'No PR found for the issue the pane follows.'
   const shown = snap.pr.headSha
-  const covered = !sha || shown.startsWith(sha) ? shown : sha
+  const covered = sha && !shown.startsWith(sha) ? sha : shown
   await recordReview($, snap.repo, snap.pr.number, covered, true)
   void refresh($)
 
@@ -333,7 +340,9 @@ export const register: Register = (on, options) => {
         ? { text: 'Ready for you to merge', color: 'success' as const }
         : merge.verdict === 'merged'
           ? { text: 'Merged', color: 'merged' as const }
-          : merge.verdict === 'none'
+          : merge.verdict === 'pending'
+            ? { text: 'Waiting on GitHub to work out whether it can merge', color: 'subtle' as const }
+            : merge.verdict === 'none'
             ? { text: 'No PR yet', color: 'subtle' as const }
             : { text: 'Not ready to merge', color: 'warning' as const }
 

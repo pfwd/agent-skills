@@ -283,7 +283,7 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
 }
 
 /** Each condition for handing the PR over to be merged; ok null means not applicable or unknown. */
-export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 'ready' | 'blocked' | 'none' | 'merged'; checks: Check[] } {
+export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 'ready' | 'blocked' | 'pending' | 'none' | 'merged'; checks: Check[] } {
   const pr = snap.pr
   if (!pr) return { verdict: 'none', checks: [] }
   if (pr.state === 'MERGED') return { verdict: 'merged', checks: [] }
@@ -360,7 +360,11 @@ export function mergeChecks(snap: Snapshot, cfg: Config = DEFAULTS): { verdict: 
     })
   }
 
-  return { verdict: checks.every(c => c.ok !== false) ? 'ready' : 'blocked', checks }
+  if (checks.some(c => c.ok === false)) return { verdict: 'blocked', checks }
+  // Until GitHub has worked out whether the PR can merge, it isn't called ready.
+  const undecided = pr.mergeable === 'UNKNOWN' || pr.mergeState === 'UNKNOWN'
+
+  return { verdict: undecided ? 'pending' : 'ready', checks }
 }
 
 /** One short line for the status bar. */

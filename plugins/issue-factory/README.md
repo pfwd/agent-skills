@@ -31,7 +31,7 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
 
 ## Settings
 
-Set them in `/config`. They're stored in settings under `pluginConfigs["issue-factory@agent-skills"].options` for the installed plugin (`pluginConfigs["issue-factory"].options` when it's loaded with `--plugin-dir`):
+Set them in `/config`. They're stored in settings under `pluginConfigs["issue-factory@agent-skills"].options` for the installed plugin (`pluginConfigs["issue-factory"].options`, or `pluginConfigs["issue-factory@inline"].options`, when it's loaded with `--plugin-dir`):
 
 | Setting | Default | What it does |
 |---|---|---|

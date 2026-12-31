@@ -280,12 +280,17 @@ const withPr = (pr: Partial<NonNullable<Snapshot['pr']>>, snap: Partial<Snapshot
 
 test('the merge verdict is ready only when every condition holds', () => {
   expect(mergeChecks(READY).verdict).toBe('ready')
-  expect(mergeChecks(withPr({ checks: null, mergeable: 'UNKNOWN', reviewDecision: null })).verdict).toBe('ready')
+  expect(mergeChecks(withPr({ checks: null, reviewDecision: null })).verdict).toBe('ready')
+  // Until GitHub has decided, it's neither ready nor blocked.
+  expect(mergeChecks(withPr({ mergeable: 'UNKNOWN' })).verdict).toBe('pending')
+  expect(mergeChecks(withPr({ mergeState: 'UNKNOWN' })).verdict).toBe('pending')
+  expect(mergeChecks(withPr({ mergeState: 'UNKNOWN', isDraft: true })).verdict).toBe('blocked')
   const blocked: [string, Snapshot][] = [
     ['branch protection', withPr({ mergeState: 'BLOCKED' })],
     ['an approval required', withPr({ reviewDecision: 'REVIEW_REQUIRED' })],
     ['changes requested', withPr({ reviewDecision: 'CHANGES_REQUESTED' })],
     ['a draft', withPr({ isDraft: true })],
+    ['a closed PR', withPr({ state: 'CLOSED' })],
     ['failing checks', withPr({ checks: 'FAILURE', failing: ['lint'] })],
     ['conflicts', withPr({ mergeable: 'CONFLICTING' })],
     ['behind its base', withPr({ mergeState: 'BEHIND' })],
@@ -350,4 +355,70 @@ test('marking reviewed covers the head the pane showed, not one pushed since', a
   } finally {
     PR.headRefOid = 'abcdef1234567890'
   }
+})
+
+test('marking reviewed with no PR shown needs the commit named', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  mock.clock(on)
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start(SESSION)
+  const answer = await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  expect(JSON.stringify(answer)).toContain('/factory reviewed <commit>')
+})
+
+test('the pane button records the head it showed', async ($, on) => {
+  fakeHost(on)
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  PR.headRefOid = '9999999aaaaaaa'
+  try {
+    await ui.press({ key: 'reviewed' })
+    await clock.settle()
+    await $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+    expect((await ui.find({ type: 'Text', text: /Independent review of the head/ }))?.text).toContain('reviewed abcdef1, head is 9999999')
+  } finally {
+    PR.headRefOid = 'abcdef1234567890'
+    await ui.unmount()
+  }
+})
+
+test('a review recorded during a refresh survives that refresh', async ($, on) => {
+  const clock = mock.clock(on)
+  fakeHost(on)
+  // A store whose reads can be held, so a refresh reads it before the review is written.
+  const kept = new Map<string, unknown>()
+  const hold = { isOn: false, isStarted: false }
+  on('store.get', async (_, e) => {
+    if (hold.isOn && e.key.startsWith('reviewed:')) {
+      hold.isStarted = true
+      const before = kept.get(e.key)
+      await clock.sleep(1_000)
+
+      return { value: before }
+    }
+
+    return { value: kept.get(e.key) }
+  })
+  on('store.set', (_, e) => {
+    kept.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  hold.isOn = true
+  const refreshing = $.command.run({ ...RUN, command: 'factory', args: 'refresh' })
+  for (let i = 0; i < 50 && !hold.isStarted; i++) await clock.settle()
+  expect(hold.isStarted).toBe(true)
+  hold.isOn = false
+  await $.command.run({ ...RUN, command: 'factory', args: 'reviewed' })
+  await clock.advance(2_000)
+  await refreshing
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Independent review/ }))?.text).toContain('covers abcdef1')
+  await ui.unmount()
 })
