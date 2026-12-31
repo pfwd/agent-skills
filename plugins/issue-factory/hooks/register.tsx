@@ -657,10 +657,11 @@ export const register: Register = (on, options) => {
       const { Box: DBox, Button: DButton, Text: DText } = $.ui.resolve(e)
       const followed = await read($, targetAtom)
       const drawn = await read($, snapAtom)
-      // Only the pressed row's own ticket: until both the target and the snapshot drawn are
-      // that row's, say it's loading.
+      // Only the pressed row's own ticket: once the ticket follows the row, draw it unless the
+      // snapshot is still another issue's. With none yet, the ticket view says it's loading, or
+      // shows the error and Retry when the fetch failed.
       const isShown =
-        !!followed && `${followed.repo}#${followed.number}` === detail && !!drawn && `${drawn.repo}#${drawn.number}` === detail
+        !!followed && `${followed.repo}#${followed.number}` === detail && (!drawn || `${drawn.repo}#${drawn.number}` === detail)
 
       return (
         <DBox flexDirection="column">

@@ -61,6 +61,8 @@ type FakeOptions = {
   sent?: string[]
   /** Holds the ticket's issue query until it resolves. */
   holdIssue?: Promise<void>
+  /** Makes the ticket's issue query fail. */
+  failIssue?: boolean
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -101,6 +103,7 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
     }
     if (argv.includes('issue(number: $n)')) {
       await fake.holdIssue
+      if (fake.failIssue) return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials', isStdoutTruncated: false, isStderrTruncated: false } }
       const issue = ITEMS[0]!.content as Record<string, unknown>
 
       return ok({ repository: { issue: { ...issue, labels: { nodes: [] }, assignees: { nodes: [] }, subIssues: { nodes: [] }, blocking: { nodes: [] } }, byBranch: { nodes: [] } } })
@@ -414,7 +417,7 @@ test('the dashboard leaves a ticket when the ticket moves elsewhere, or on /fact
   await board.unmount()
 })
 
-test('the ticket view says loading until the pressed row is drawn, and refreshes a stale board', { options: BOARD_OPTIONS }, async ($, on) => {
+test('the ticket view says loading until the pressed row is drawn, and the board keeps polling', { options: BOARD_OPTIONS }, async ($, on) => {
   const queries: string[] = []
   // The issue query is held, so the ticket stays unloaded while the test looks.
   let release = () => {}
@@ -427,12 +430,14 @@ test('the ticket view says loading until the pressed row is drawn, and refreshes
   const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   const pressing = board.press({ key: 'row:o/app#42' })
   await clock.settle()
-  expect((await texts(board)).join('\n')).toContain('Loading o/app#42…')
+  const loading = (await texts(board)).join('\n')
+  expect(loading).toContain('o/app#42')
+  expect(loading).toContain('Loading from GitHub')
   release()
   await pressing
   expect((await board.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
 
-  // Five minutes on, the board is fetched again though the ticket view shows.
+  // Five minutes on, the board is still polled though the ticket view shows.
   queries.length = 0
   await clock.advance(300_000)
   expect(queries.length).toBeGreaterThan(0)
@@ -453,5 +458,19 @@ test('a cd into another feature branch takes the dashboard back to the list', { 
   await $.tool.call({ tool: 'Bash', command: 'cd /work/wt && make test' })
   await clock.settle()
   expect(await board.find({ key: 'board-back' })).toBeUndefined()
+  await board.unmount()
+})
+
+test('a ticket that fails to load shows the error and Retry in the dashboard', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], { failIssue: true })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  expect((await texts(board)).join('\n')).toContain("Couldn't load: HTTP 401: Bad credentials")
+  expect(await board.find({ key: 'retry' })).toBeTruthy()
+  expect(await board.find({ key: 'board-back' })).toBeTruthy()
   await board.unmount()
 })
