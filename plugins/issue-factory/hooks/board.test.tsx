@@ -59,6 +59,8 @@ type FakeOptions = {
   fail?: { isOn: boolean }
   /** Each GraphQL query's text, for checking what reaches GitHub. */
   sent?: string[]
+  /** Holds the ticket's issue query until it resolves. */
+  holdIssue?: Promise<void>
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -72,6 +74,9 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
   on('process.run', async (_, e) => {
     const argv = e.argv.join(' ')
     fake.sent?.push(e.argv.find(a => a.startsWith('query=')) ?? '')
+    // A checkout of #43's feature branch, for following a cd into it.
+    if (argv.includes('/work/wt') && argv.includes('rev-parse')) return { value: { exitCode: 0, stdout: '43-schedule-exports\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    if (argv.includes('/work/wt') && argv.includes('remote get-url')) return { value: { exitCode: 0, stdout: 'git@github.com:o/app.git\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (argv.includes('rev-parse') || argv.includes('remote get-url')) {
       return { value: { exitCode: 1, stdout: '', stderr: 'not a repo', isStdoutTruncated: false, isStderrTruncated: false } }
     }
@@ -95,6 +100,7 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
       return ok({ repository: { pullRequest: { ...P(60, { title: 'Bump deps' }), labels: { nodes: [] }, assignees: { nodes: [] }, milestone: null } } })
     }
     if (argv.includes('issue(number: $n)')) {
+      await fake.holdIssue
       const issue = ITEMS[0]!.content as Record<string, unknown>
 
       return ok({ repository: { issue: { ...issue, labels: { nodes: [] }, assignees: { nodes: [] }, subIssues: { nodes: [] }, blocking: { nodes: [] } }, byBranch: { nodes: [] } } })
@@ -404,6 +410,48 @@ test('the dashboard leaves a ticket when the ticket moves elsewhere, or on /fact
   await board.press({ key: 'row:o/app#42' })
   expect(await board.find({ key: 'board-back' })).toBeTruthy()
   await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  expect(await board.find({ key: 'board-back' })).toBeUndefined()
+  await board.unmount()
+})
+
+test('the ticket view says loading until the pressed row is drawn, and refreshes a stale board', { options: BOARD_OPTIONS }, async ($, on) => {
+  const queries: string[] = []
+  // The issue query is held, so the ticket stays unloaded while the test looks.
+  let release = () => {}
+  const holdIssue = new Promise<void>(r => (release = r))
+  fakeGitHub(on, queries, { holdIssue })
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  const pressing = board.press({ key: 'row:o/app#42' })
+  await clock.settle()
+  expect((await texts(board)).join('\n')).toContain('Loading o/app#42…')
+  release()
+  await pressing
+  expect((await board.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+
+  // Five minutes on, the board is fetched again though the ticket view shows.
+  queries.length = 0
+  await clock.advance(300_000)
+  expect(queries.length).toBeGreaterThan(0)
+  await board.unmount()
+})
+
+test('a cd into another feature branch takes the dashboard back to the list', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  const clock = mock.clock(on)
+  on('tool.call', () => ({ result: {} }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  expect(await board.find({ key: 'board-back' })).toBeTruthy()
+  await $.command.run({ ...RUN, command: 'factory', args: 'auto' })
+  await $.tool.call({ tool: 'Bash', command: 'cd /work/wt && make test' })
+  await clock.settle()
   expect(await board.find({ key: 'board-back' })).toBeUndefined()
   await board.unmount()
 })

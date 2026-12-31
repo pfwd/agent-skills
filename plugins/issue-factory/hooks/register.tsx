@@ -24,7 +24,7 @@ const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null,
 const NO_FILTER: BoardFilter = { text: '', repo: '', view: 'recent', milestone: '' }
 const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-1' })
 const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
-const detailAtom = atom({ plugin: 'issue-factory', key: 'boardDetail' } as const, null, { shape: 'board-detail-1' })
+const detailAtom = atom({ plugin: 'issue-factory', key: 'boardDetail' } as const, null, { shape: 'board-detail-2' })
 
 const reviewedKey = (repo: string, pr: number) => `reviewed:${repo}#${pr}`
 
@@ -656,8 +656,11 @@ export const register: Register = (on, options) => {
     if (detail) {
       const { Box: DBox, Button: DButton, Text: DText } = $.ui.resolve(e)
       const followed = await read($, targetAtom)
-      // Only the pressed row's own ticket: until the ticket follows it, say it's loading.
-      const isShown = !!followed && `${followed.repo}#${followed.number}` === detail
+      const drawn = await read($, snapAtom)
+      // Only the pressed row's own ticket: until both the target and the snapshot drawn are
+      // that row's, say it's loading.
+      const isShown =
+        !!followed && `${followed.repo}#${followed.number}` === detail && !!drawn && `${drawn.repo}#${drawn.number}` === detail
 
       return (
         <DBox flexDirection="column">
