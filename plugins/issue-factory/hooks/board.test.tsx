@@ -386,3 +386,24 @@ test('the ticket pane sends names as variables and asks for the newest PR below'
   expect(stack).toContain('baseRefName: $head')
   expect(stack).not.toContain('"o"')
 })
+
+test('the dashboard leaves a ticket when the ticket moves elsewhere, or on /factory board', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  expect(await board.find({ key: 'board-back' })).toBeTruthy()
+  // Following another issue elsewhere: the dashboard goes back to the list, not to #43's ticket.
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#43' })
+  expect(await board.find({ key: 'board-back' })).toBeUndefined()
+  expect(await board.find({ key: 'row:o/app#42' })).toBeTruthy()
+
+  await board.press({ key: 'row:o/app#42' })
+  expect(await board.find({ key: 'board-back' })).toBeTruthy()
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  expect(await board.find({ key: 'board-back' })).toBeUndefined()
+  await board.unmount()
+})

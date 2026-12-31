@@ -153,6 +153,9 @@ async function track($: EngineInterface, next: Omit<Target, 'isPinned'>, isPinne
   const written: Target = { ...next, branch: next.branch ?? (same ? current.branch : undefined), isPinned }
   latest = written
   await update($, targetAtom, () => written)
+  // The dashboard shows a row's ticket only while the ticket follows that row.
+  const detail = latestDetail !== undefined ? latestDetail : await read($, detailAtom)
+  if (detail && detail !== `${written.repo}#${written.number}`) await setDetail($, null)
   if (!same) await writeSnap($, () => null)
   await refresh($)
 }
@@ -286,6 +289,8 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
 }
 
 async function openBoard($: EngineInterface) {
+  // /factory board always lands on the list.
+  await setDetail($, null)
   const { isPlaced } = await $.ui.open({ id: BOARD, title: BOARD_TITLE })
   isBoardOpen = isPlaced
   await refreshBoard($)
@@ -298,12 +303,20 @@ async function openBoard($: EngineInterface) {
 async function openTicket($: EngineInterface, row: BoardRow) {
   // A PR row whose issue isn't listed opens that issue; one that closes none opens the PR.
   const next = row.opens ?? { repo: row.repo, number: row.number, isPr: row.isPr || undefined }
-  await update($, detailAtom, () => `${next.repo}#${next.number}`)
+  await setDetail($, `${next.repo}#${next.number}`)
   await track($, next, true)
 }
 
 async function closeTicket($: EngineInterface) {
-  await update($, detailAtom, () => null)
+  await setDetail($, null)
+}
+
+// The row the dashboard shows, as last written (a dispatch reads `$.state` as it began).
+let latestDetail: string | null | undefined
+
+async function setDetail($: EngineInterface, key: string | null) {
+  latestDetail = key
+  await update($, detailAtom, () => key)
 }
 
 /** The ticket, as the ticket pane draws it and the dashboard draws a row's. */
@@ -629,25 +642,29 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: BOARD }, async ($, e) => {
     const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const filter = (await read($, filterAtom)) ?? NO_FILTER
+    const board = await read($, boardAtom)
+    const { value: status } = await $.state.get(boardStatusRef)
+    // Drawn means open, after a reload too, whichever view shows; a board older than the poll
+    // is fetched again. Not after an error: each redraw would try again at once.
+    isBoardOpen = true
+    if (!status?.isLoading && !status?.error && (!board || Date.now() - board.fetchedAt > BOARD_POLL_MS)) {
+      $.clock.after(0, () => refreshBoard($))
+    }
+
     const detail = await read($, detailAtom)
     if (detail) {
-      const { Box: DBox, Button: DButton } = $.ui.resolve(e)
+      const { Box: DBox, Button: DButton, Text: DText } = $.ui.resolve(e)
+      const followed = await read($, targetAtom)
+      // Only the pressed row's own ticket: until the ticket follows it, say it's loading.
+      const isShown = !!followed && `${followed.repo}#${followed.number}` === detail
 
       return (
         <DBox flexDirection="column">
           <DButton key="board-back" label="← Board" onPress={() => closeTicket($)} />
-          <DBox marginTop={1}>{await ticketView($, e)}</DBox>
+          <DBox marginTop={1}>{isShown ? await ticketView($, e) : <DText dimColor>Loading {detail}…</DText>}</DBox>
         </DBox>
       )
-    }
-    const filter = (await read($, filterAtom)) ?? NO_FILTER
-    const board = await read($, boardAtom)
-    const { value: status } = await $.state.get(boardStatusRef)
-    // Drawn means open, after a reload too; a board older than the poll is fetched again.
-    isBoardOpen = true
-    // Not after an error: each redraw would try again at once. The poll and Refresh retry it.
-    if (!status?.isLoading && !status?.error && (!board || Date.now() - board.fetchedAt > BOARD_POLL_MS)) {
-      $.clock.after(0, () => refreshBoard($))
     }
     const isStale = !!board && !!board.filter && !sameFilter(board.filter, filter)
     const cols = Math.max(30, e.props.bodyColumns ?? 80)
