@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
 import { fetchBoard } from './board'
@@ -24,6 +24,7 @@ const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null,
 const NO_FILTER: BoardFilter = { text: '', repo: '', view: 'recent', milestone: '' }
 const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-1' })
 const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
+const detailAtom = atom({ plugin: 'issue-factory', key: 'boardDetail' } as const, null, { shape: 'board-detail-1' })
 
 const reviewedKey = (repo: string, pr: number) => `reviewed:${repo}#${pr}`
 
@@ -245,10 +246,12 @@ async function reviewOf($: EngineInterface, repo: string, pr: number): Promise<R
 async function refreshBoard($: EngineInterface): Promise<void> {
   if (boardInFlight) return boardInFlight
   boardInFlight = (async () => {
+    let fetching: BoardFilter | undefined
     try {
       // Fetch until the filter fetched is still the one set, so a change mid-fetch is never lost.
       for (let round = 0; round < 3; round++) {
         const filter = await currentFilter($)
+        fetching = filter
         await $.state.set(boardStatusRef, { isLoading: true })
         const board = await fetchBoard(runner($), cfg, filter, (repo, pr) => reviewOf($, repo, pr), Date.now())
         if (!sameFilter(filter, await currentFilter($))) continue
@@ -260,7 +263,13 @@ async function refreshBoard($: EngineInterface): Promise<void> {
       // The filter kept changing: fetch again once this flight has ended.
       $.clock.after(0, () => refreshBoard($))
     } catch (err) {
-      await $.state.set(boardStatusRef, { isLoading: false, error: err instanceof Error ? err.message : String(err) })
+      // A fetch for a filter since changed failed: fetch the current one rather than blame it.
+      if (fetching && !sameFilter(fetching, await currentFilter($))) {
+        await $.state.set(boardStatusRef, { isLoading: false })
+        $.clock.after(0, () => refreshBoard($))
+      } else {
+        await $.state.set(boardStatusRef, { isLoading: false, error: err instanceof Error ? err.message : String(err) })
+      }
     } finally {
       boardInFlight = undefined
     }
@@ -282,12 +291,204 @@ async function openBoard($: EngineInterface) {
   await refreshBoard($)
 }
 
-/** Pins the ticket pane to a row's issue, or to its PR when it closes no issue, and opens it. */
+/**
+ * Shows a row's ticket inside the dashboard, and pins the ticket pane to it too. The ticket is
+ * drawn in the dashboard itself because a surface may not raise another pane's tab on a press.
+ */
 async function openTicket($: EngineInterface, row: BoardRow) {
   // A PR row whose issue isn't listed opens that issue; one that closes none opens the PR.
   const next = row.opens ?? { repo: row.repo, number: row.number, isPr: row.isPr || undefined }
+  await update($, detailAtom, () => `${next.repo}#${next.number}`)
   await track($, next, true)
-  await $.ui.open({ id: PANE, title: TITLE, focus: true })
+}
+
+async function closeTicket($: EngineInterface) {
+  await update($, detailAtom, () => null)
+}
+
+/** The ticket, as the ticket pane draws it and the dashboard draws a row's. */
+async function ticketView($: EngineInterface, e: RenderInput<'Pane'>) {
+  const { Box, Text, Button, Link } = $.ui.resolve(e)
+  const target = await read($, targetAtom)
+  const snap = await read($, snapAtom)
+  const { value: status } = await $.state.get(statusRef)
+  const cols = Math.max(20, e.props.bodyColumns ?? 60)
+  const clip = (s: string, n = cols) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
+
+  if (!target) {
+    return (
+      <Box flexDirection="column">
+        <Text dimColor>No issue yet.</Text>
+        <Text dimColor>Work on a feature branch like 42-short-name, or run /factory owner/repo#42.</Text>
+      </Box>
+    )
+  }
+  if (!snap) {
+    return (
+      <Box flexDirection="column">
+        <Text>
+          {target.repo}#{target.number}
+        </Text>
+        <Text dimColor>{status?.error ? `Couldn't load: ${status.error}` : 'Loading from GitHub…'}</Text>
+        {status?.error ? <Button key="retry" label="Retry" onPress={() => refresh($)} /> : null}
+      </Box>
+    )
+  }
+
+  const st = stages(snap, target, cfg)
+  const merge = mergeChecks(snap, cfg)
+  const questions = openQuestions(snap, cfg)
+  const pr = snap.pr
+  const current = st.find(s => s.state === 'current')
+  const verdict =
+    merge.verdict === 'ready'
+      ? { text: 'Ready for you to merge', color: 'success' as const }
+      : merge.verdict === 'merged'
+        ? { text: 'Merged', color: 'merged' as const }
+        : merge.verdict === 'pending'
+          ? { text: 'Waiting on GitHub to work out whether it can merge', color: 'subtle' as const }
+          : merge.verdict === 'none'
+          ? { text: 'No PR yet', color: 'subtle' as const }
+          : { text: 'Not ready to merge', color: 'warning' as const }
+
+  if (e.props.placement === 'widget') {
+    return (
+      <Box flexDirection="column">
+        <Text weight="bold">#{snap.number} {clip(snap.title, cols - 6)}</Text>
+        <Text dimColor>{current ? current.label : 'All stages done'}</Text>
+        <Text color={verdict.color}>{verdict.text}</Text>
+      </Box>
+    )
+  }
+
+  const glyph: Record<StageState, { mark: string; color?: 'success' | 'warning' | 'suggestion' | 'subtle' }> = {
+    done: { mark: '✓', color: 'success' },
+    current: { mark: '▶', color: 'suggestion' },
+    warn: { mark: '!', color: 'warning' },
+    todo: { mark: '·', color: 'subtle' },
+    skip: { mark: '–', color: 'subtle' },
+  }
+  const refLine = (r: Ref, here: string) => {
+    const closed = r.state === 'CLOSED' || r.state === 'MERGED'
+    const name = r.repo && r.repo !== here ? `${r.repo.split('/')[1]}#${r.number}` : `#${r.number}`
+
+    return (
+      <Text dimColor={closed}>
+        {'  '}
+        <Text color={closed ? 'success' : r.state === 'UNKNOWN' ? 'subtle' : 'warning'}>{closed ? '✓' : r.state === 'UNKNOWN' ? '?' : '○'}</Text> {name}{' '}
+        {clip(r.title || '', cols - name.length - 6)}
+      </Text>
+    )
+  }
+  const heading = (s: string) => (
+    <Box marginTop={1}>
+      <Text weight="bold" dimColor>
+        {s}
+      </Text>
+    </Box>
+  )
+  const subClosed = snap.subIssues.filter(s => s.state === 'CLOSED').length
+  const age = Math.round((Date.now() - snap.fetchedAt) / 1000)
+  const ageText = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`
+  const meta = [
+    snap.repo,
+    snap.isPr ? `PR ${snap.state.toLowerCase()}` : snap.state.toLowerCase(),
+    snap.milestone && `milestone: ${snap.milestone}`,
+    ...snap.labels,
+    snap.board?.status && `board: ${snap.board.status}`,
+    snap.board?.extra && `${snap.board.extra.name.toLowerCase()}: ${snap.board.extra.value}`,
+    snap.assignees.length ? `@${snap.assignees.join(', @')}` : undefined,
+  ].filter(Boolean)
+
+  const hasDeps =
+    snap.blockedBy.length || snap.blocking.length || snap.parent || snap.subIssues.length || snap.mentioned.length || pr?.below || pr?.above.length
+
+  return (
+    <Box flexDirection="column">
+      <Text weight="bold">
+        #{snap.number} {clip(snap.title, cols - String(snap.number).length - 2)}
+      </Text>
+      <Text dimColor>{meta.join(' · ')}</Text>
+      {pr ? (
+        <Text>
+          PR #{pr.number} <Text color={pr.state === 'MERGED' ? 'merged' : pr.isDraft ? 'subtle' : 'success'}>{pr.state === 'OPEN' ? (pr.isDraft ? 'draft' : 'ready') : pr.state.toLowerCase()}</Text>
+          <Text dimColor>
+            {' '}
+            {clip(`${pr.head} → ${pr.base}`, cols - 18)}
+          </Text>
+        </Text>
+      ) : (
+        <Text dimColor>No PR yet{target.branch ? ` (branch ${target.branch})` : ''}</Text>
+      )}
+      {target.isPinned ? <Text dimColor>Pinned: /factory auto follows the branch again.</Text> : null}
+
+      {heading('STAGE')}
+      {st.map(s => (
+        <Text dimColor={s.state === 'todo' || s.state === 'skip'}>
+          <Text color={glyph[s.state].color}>{glyph[s.state].mark}</Text> {s.state === 'current' ? <Text weight="bold">{s.label}</Text> : s.label}
+          {s.note ? <Text dimColor> — {clip(s.note, Math.max(10, cols - s.label.length - 6))}</Text> : null}
+        </Text>
+      ))}
+
+      {heading('MERGE')}
+      <Text color={verdict.color} weight="bold">
+        {verdict.text}
+      </Text>
+      {merge.checks.map(c => (
+        <Text dimColor={c.ok === true}>
+          <Text color={c.ok === true ? 'success' : c.ok === false ? 'error' : 'subtle'}>{c.ok === true ? '✓' : c.ok === false ? '✗' : '–'}</Text> {c.label}
+          {c.note ? <Text dimColor> — {clip(c.note, Math.max(10, cols - c.label.length - 6))}</Text> : null}
+        </Text>
+      ))}
+
+      {heading(`OPEN QUESTIONS${questions.length || pr?.unresolved.length ? ` (${questions.length + (pr?.unresolved.length ?? 0)})` : ''}`)}
+      {questions.length === 0 && !pr?.unresolved.length ? <Text dimColor>None found in the issue or PR.</Text> : null}
+      {questions.map(q => (
+        <Text>
+          <Text color="warning">?</Text> {q}
+        </Text>
+      ))}
+      {(pr?.unresolved ?? []).slice(0, 8).map(t => (
+        <Text>
+          <Text color="warning">◆</Text> <Text dimColor>{t.path ? `${t.path} · ` : ''}{t.author}:</Text> {clip(t.text, cols * 2)}
+        </Text>
+      ))}
+
+      {heading('DEPENDENCIES')}
+      {!hasDeps ? <Text dimColor>None recorded.</Text> : null}
+      {snap.blockedBy.length ? <Text>Blocked by</Text> : null}
+      {snap.blockedBy.map(r => refLine(r, snap.repo))}
+      {snap.blocking.length ? <Text>Blocking (waits on this)</Text> : null}
+      {snap.blocking.map(r => refLine(r, snap.repo))}
+      {snap.parent ? <Text>Parent</Text> : null}
+      {snap.parent ? refLine(snap.parent, snap.repo) : null}
+      {snap.subIssues.length ? (
+        <Text>
+          Sub-issues <Text dimColor>({subClosed}/{snap.subIssues.length} closed)</Text>
+        </Text>
+      ) : null}
+      {snap.subIssues.slice(0, 12).map(r => refLine(r, snap.repo))}
+      {pr?.below ? <Text>Stacked on</Text> : null}
+      {pr?.below ? refLine(pr.below, snap.repo) : null}
+      {pr?.above.length ? <Text>Stacked above it</Text> : null}
+      {(pr?.above ?? []).map(r => refLine(r, snap.repo))}
+      {snap.mentioned.length ? <Text>Named in Dependencies</Text> : null}
+      {snap.mentioned.map(r => refLine(r, snap.repo))}
+
+      <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
+        <Button key="refresh" label={status?.isLoading ? 'Refreshing…' : 'Refresh'} onPress={() => refresh($)} />
+        {pr && (snap.reviewedSha !== pr.headSha || snap.reviewClean === false) && pr.state === 'OPEN' ? (
+          <Button key="reviewed" label={`Mark ${pr.headSha.slice(0, 7)} reviewed`} onPress={() => markReviewed($, pr.headSha).then(() => undefined)} />
+        ) : null}
+        <Link key="issue" href={snap.url} label="Issue" />
+        {pr ? <Link key="pr" href={pr.url} label="PR" /> : null}
+      </Box>
+      <Text dimColor>
+        Updated {ageText}
+        {status?.error ? ` · last refresh failed: ${clip(status.error, cols - 30)}` : ''}
+      </Text>
+    </Box>
+  )
 }
 
 export const register: Register = (on, options) => {
@@ -311,6 +512,8 @@ export const register: Register = (on, options) => {
     if (await currentTarget($)) void $.ui.open({ id: PANE, title: TITLE })
     $.clock.every(POLL_MS, () => refresh($))
     $.clock.every(BOARD_POLL_MS, () => (isBoardOpen ? refreshBoard($) : undefined))
+    // A reload mid-fetch leaves no fetch running: clear its loading mark so the pane fetches again.
+    await $.state.set(boardStatusRef, { isLoading: false })
 
     return started
   })
@@ -426,6 +629,17 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: BOARD }, async ($, e) => {
     const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const detail = await read($, detailAtom)
+    if (detail) {
+      const { Box: DBox, Button: DButton } = $.ui.resolve(e)
+
+      return (
+        <DBox flexDirection="column">
+          <DButton key="board-back" label="← Board" onPress={() => closeTicket($)} />
+          <DBox marginTop={1}>{await ticketView($, e)}</DBox>
+        </DBox>
+      )
+    }
     const filter = (await read($, filterAtom)) ?? NO_FILTER
     const board = await read($, boardAtom)
     const { value: status } = await $.state.get(boardStatusRef)
@@ -577,187 +791,6 @@ export const register: Register = (on, options) => {
     )
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Link } = $.ui.resolve(e)
-    const target = await read($, targetAtom)
-    const snap = await read($, snapAtom)
-    const { value: status } = await $.state.get(statusRef)
-    const cols = Math.max(20, e.props.bodyColumns ?? 60)
-    const clip = (s: string, n = cols) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
+  on('ui.render', { component: 'Pane', requestId: PANE }, ($, e) => ticketView($, e))
 
-    if (!target) {
-      return (
-        <Box flexDirection="column">
-          <Text dimColor>No issue yet.</Text>
-          <Text dimColor>Work on a feature branch like 42-short-name, or run /factory owner/repo#42.</Text>
-        </Box>
-      )
-    }
-    if (!snap) {
-      return (
-        <Box flexDirection="column">
-          <Text>
-            {target.repo}#{target.number}
-          </Text>
-          <Text dimColor>{status?.error ? `Couldn't load: ${status.error}` : 'Loading from GitHub…'}</Text>
-          {status?.error ? <Button key="retry" label="Retry" onPress={() => refresh($)} /> : null}
-        </Box>
-      )
-    }
-
-    const st = stages(snap, target, cfg)
-    const merge = mergeChecks(snap, cfg)
-    const questions = openQuestions(snap, cfg)
-    const pr = snap.pr
-    const current = st.find(s => s.state === 'current')
-    const verdict =
-      merge.verdict === 'ready'
-        ? { text: 'Ready for you to merge', color: 'success' as const }
-        : merge.verdict === 'merged'
-          ? { text: 'Merged', color: 'merged' as const }
-          : merge.verdict === 'pending'
-            ? { text: 'Waiting on GitHub to work out whether it can merge', color: 'subtle' as const }
-            : merge.verdict === 'none'
-            ? { text: 'No PR yet', color: 'subtle' as const }
-            : { text: 'Not ready to merge', color: 'warning' as const }
-
-    if (e.props.placement === 'widget') {
-      return (
-        <Box flexDirection="column">
-          <Text weight="bold">#{snap.number} {clip(snap.title, cols - 6)}</Text>
-          <Text dimColor>{current ? current.label : 'All stages done'}</Text>
-          <Text color={verdict.color}>{verdict.text}</Text>
-        </Box>
-      )
-    }
-
-    const glyph: Record<StageState, { mark: string; color?: 'success' | 'warning' | 'suggestion' | 'subtle' }> = {
-      done: { mark: '✓', color: 'success' },
-      current: { mark: '▶', color: 'suggestion' },
-      warn: { mark: '!', color: 'warning' },
-      todo: { mark: '·', color: 'subtle' },
-      skip: { mark: '–', color: 'subtle' },
-    }
-    const refLine = (r: Ref, here: string) => {
-      const closed = r.state === 'CLOSED' || r.state === 'MERGED'
-      const name = r.repo && r.repo !== here ? `${r.repo.split('/')[1]}#${r.number}` : `#${r.number}`
-
-      return (
-        <Text dimColor={closed}>
-          {'  '}
-          <Text color={closed ? 'success' : r.state === 'UNKNOWN' ? 'subtle' : 'warning'}>{closed ? '✓' : r.state === 'UNKNOWN' ? '?' : '○'}</Text> {name}{' '}
-          {clip(r.title || '', cols - name.length - 6)}
-        </Text>
-      )
-    }
-    const heading = (s: string) => (
-      <Box marginTop={1}>
-        <Text weight="bold" dimColor>
-          {s}
-        </Text>
-      </Box>
-    )
-    const subClosed = snap.subIssues.filter(s => s.state === 'CLOSED').length
-    const age = Math.round((Date.now() - snap.fetchedAt) / 1000)
-    const ageText = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`
-    const meta = [
-      snap.repo,
-      snap.isPr ? `PR ${snap.state.toLowerCase()}` : snap.state.toLowerCase(),
-      snap.milestone && `milestone: ${snap.milestone}`,
-      ...snap.labels,
-      snap.board?.status && `board: ${snap.board.status}`,
-      snap.board?.extra && `${snap.board.extra.name.toLowerCase()}: ${snap.board.extra.value}`,
-      snap.assignees.length ? `@${snap.assignees.join(', @')}` : undefined,
-    ].filter(Boolean)
-
-    const hasDeps =
-      snap.blockedBy.length || snap.blocking.length || snap.parent || snap.subIssues.length || snap.mentioned.length || pr?.below || pr?.above.length
-
-    return (
-      <Box flexDirection="column">
-        <Text weight="bold">
-          #{snap.number} {clip(snap.title, cols - String(snap.number).length - 2)}
-        </Text>
-        <Text dimColor>{meta.join(' · ')}</Text>
-        {pr ? (
-          <Text>
-            PR #{pr.number} <Text color={pr.state === 'MERGED' ? 'merged' : pr.isDraft ? 'subtle' : 'success'}>{pr.state === 'OPEN' ? (pr.isDraft ? 'draft' : 'ready') : pr.state.toLowerCase()}</Text>
-            <Text dimColor>
-              {' '}
-              {clip(`${pr.head} → ${pr.base}`, cols - 18)}
-            </Text>
-          </Text>
-        ) : (
-          <Text dimColor>No PR yet{target.branch ? ` (branch ${target.branch})` : ''}</Text>
-        )}
-        {target.isPinned ? <Text dimColor>Pinned: /factory auto follows the branch again.</Text> : null}
-
-        {heading('STAGE')}
-        {st.map(s => (
-          <Text dimColor={s.state === 'todo' || s.state === 'skip'}>
-            <Text color={glyph[s.state].color}>{glyph[s.state].mark}</Text> {s.state === 'current' ? <Text weight="bold">{s.label}</Text> : s.label}
-            {s.note ? <Text dimColor> — {clip(s.note, Math.max(10, cols - s.label.length - 6))}</Text> : null}
-          </Text>
-        ))}
-
-        {heading('MERGE')}
-        <Text color={verdict.color} weight="bold">
-          {verdict.text}
-        </Text>
-        {merge.checks.map(c => (
-          <Text dimColor={c.ok === true}>
-            <Text color={c.ok === true ? 'success' : c.ok === false ? 'error' : 'subtle'}>{c.ok === true ? '✓' : c.ok === false ? '✗' : '–'}</Text> {c.label}
-            {c.note ? <Text dimColor> — {clip(c.note, Math.max(10, cols - c.label.length - 6))}</Text> : null}
-          </Text>
-        ))}
-
-        {heading(`OPEN QUESTIONS${questions.length || pr?.unresolved.length ? ` (${questions.length + (pr?.unresolved.length ?? 0)})` : ''}`)}
-        {questions.length === 0 && !pr?.unresolved.length ? <Text dimColor>None found in the issue or PR.</Text> : null}
-        {questions.map(q => (
-          <Text>
-            <Text color="warning">?</Text> {q}
-          </Text>
-        ))}
-        {(pr?.unresolved ?? []).slice(0, 8).map(t => (
-          <Text>
-            <Text color="warning">◆</Text> <Text dimColor>{t.path ? `${t.path} · ` : ''}{t.author}:</Text> {clip(t.text, cols * 2)}
-          </Text>
-        ))}
-
-        {heading('DEPENDENCIES')}
-        {!hasDeps ? <Text dimColor>None recorded.</Text> : null}
-        {snap.blockedBy.length ? <Text>Blocked by</Text> : null}
-        {snap.blockedBy.map(r => refLine(r, snap.repo))}
-        {snap.blocking.length ? <Text>Blocking (waits on this)</Text> : null}
-        {snap.blocking.map(r => refLine(r, snap.repo))}
-        {snap.parent ? <Text>Parent</Text> : null}
-        {snap.parent ? refLine(snap.parent, snap.repo) : null}
-        {snap.subIssues.length ? (
-          <Text>
-            Sub-issues <Text dimColor>({subClosed}/{snap.subIssues.length} closed)</Text>
-          </Text>
-        ) : null}
-        {snap.subIssues.slice(0, 12).map(r => refLine(r, snap.repo))}
-        {pr?.below ? <Text>Stacked on</Text> : null}
-        {pr?.below ? refLine(pr.below, snap.repo) : null}
-        {pr?.above.length ? <Text>Stacked above it</Text> : null}
-        {(pr?.above ?? []).map(r => refLine(r, snap.repo))}
-        {snap.mentioned.length ? <Text>Named in Dependencies</Text> : null}
-        {snap.mentioned.map(r => refLine(r, snap.repo))}
-
-        <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="refresh" label={status?.isLoading ? 'Refreshing…' : 'Refresh'} onPress={() => refresh($)} />
-          {pr && (snap.reviewedSha !== pr.headSha || snap.reviewClean === false) && pr.state === 'OPEN' ? (
-            <Button key="reviewed" label={`Mark ${pr.headSha.slice(0, 7)} reviewed`} onPress={() => markReviewed($, pr.headSha).then(() => undefined)} />
-          ) : null}
-          <Link key="issue" href={snap.url} label="Issue" />
-          {pr ? <Link key="pr" href={pr.url} label="PR" /> : null}
-        </Box>
-        <Text dimColor>
-          Updated {ageText}
-          {status?.error ? ` · last refresh failed: ${clip(status.error, cols - 30)}` : ''}
-        </Text>
-      </Box>
-    )
-  })
 }

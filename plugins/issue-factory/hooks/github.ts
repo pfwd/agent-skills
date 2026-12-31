@@ -203,24 +203,36 @@ export async function fetchSnapshot(run: Run, target: Target, cwd: string, cfg: 
   // Second round: the stack around the PR, and the state of refs the Dependencies section names.
   const deps = dependencyRefs(issue.body ?? '', target.repo)
   const parts: string[] = []
+  // Every name and number goes as a variable, never into the query text.
+  const vals: Record<string, string | number> = {}
+  const decls: string[] = []
+  const v = (name: string, type: 'String!' | 'Int!', value: string | number) => {
+    vals[name] = value
+    decls.push(`$${name}: ${type}`)
+
+    return `$${name}`
+  }
   deps.forEach((d, i) => {
     const [dOwner = '', dName = ''] = d.repo.split('/')
     parts.push(
-      `d${i}: repository(owner: ${JSON.stringify(dOwner)}, name: ${JSON.stringify(dName)}) { issueOrPullRequest(number: ${d.number}) { __typename ... on Issue { number title state } ... on PullRequest { number title state } } }`,
+      `d${i}: repository(owner: ${v(`do${i}`, 'String!', dOwner)}, name: ${v(`dn${i}`, 'String!', dName)}) { issueOrPullRequest(number: ${v(`dx${i}`, 'Int!', d.number)}) { __typename ... on Issue { number title state } ... on PullRequest { number title state } } }`,
     )
   })
   if (pr) {
     const stackBits = [
-      `above: pullRequests(baseRefName: ${JSON.stringify(pr.head)}, states: OPEN, first: 10) { nodes { number title state } }`,
+      `above: pullRequests(baseRefName: ${v('head', 'String!', pr.head)}, states: OPEN, first: 10) { nodes { number title state } }`,
     ]
     if (!cfg.trunks.includes(pr.base)) {
-      stackBits.push(`below: pullRequests(headRefName: ${JSON.stringify(pr.base)}, first: 1) { nodes { number title state } }`)
+      // The newest PR from that branch: a reused branch name can have older, merged ones.
+      stackBits.push(
+        `below: pullRequests(headRefName: ${v('base', 'String!', pr.base)}, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number title state } }`,
+      )
     }
-    parts.push(`stack: repository(owner: ${JSON.stringify(o)}, name: ${JSON.stringify(r)}) { ${stackBits.join(' ')} }`)
+    parts.push(`stack: repository(owner: ${v('so', 'String!', o)}, name: ${v('sr', 'String!', r)}) { ${stackBits.join(' ')} }`)
   }
   const mentioned: Ref[] = deps.map(d => ({ ...d, title: '', state: 'UNKNOWN', isPr: false }))
   if (parts.length) {
-    const more = await graphql(run, `query { ${parts.join('\n')} }`, {}).catch(() => undefined)
+    const more = await graphql(run, `query(${decls.join(', ')}) { ${parts.join('\n')} }`, vals).catch(() => undefined)
     const data = more?.data ?? {}
     deps.forEach((d, i) => {
       const node = data[`d${i}`]?.issueOrPullRequest

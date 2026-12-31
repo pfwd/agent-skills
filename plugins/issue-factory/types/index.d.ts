@@ -148,6 +148,8 @@ declare module 'claude-code' {
       board: Shaped<Board | null>
       boardFilter: Shaped<BoardFilter>
       boardStatus: FetchStatus
+      /** The row the dashboard shows the ticket of, `owner/name#n`; null for the list. */
+      boardDetail: Shaped<string | null>
     }
   }
 }

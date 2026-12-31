@@ -7,7 +7,7 @@ A Claude Code pane that follows the GitHub issue you're working on and shows how
 - **Open questions:** a hold marker in the title (see Settings), missing acceptance criteria, items under an "Open questions" heading, unchecked `- [ ]` tasks, TBD and TODO lines, and unresolved PR review threads.
 - **Dependencies:** blocked by and blocking (GitHub's issue dependencies), parent and sub-issues, the PR stack below and above, and the issues a "Dependencies" section names, each with its state.
 
-- **Dashboard** (`/factory board`): every issue and PR on a GitHub Projects board, each with its current stage and merge verdict, under a snapshot that counts them by stage and by verdict. Search, a repo drop-down and a view (the last 14 days, a milestone, or all) narrow it; pressing a row opens the ticket pane on it.
+- **Dashboard** (`/factory board`): every issue and PR on a GitHub Projects board, each with its current stage and merge verdict, under a snapshot that counts them by stage and by verdict. Search, a repo drop-down and a view (the last 14 days, a milestone, or all) narrow it; pressing a row shows its ticket in the dashboard (← Board goes back) and pins the ticket pane to it.
 
 It reads the issue and PR with `gh`, and works with the issue forms and lifecycle the [skills in this repo](../../README.md) describe (`plan-ticket`, `grill-me`, `independent-review`, `stacks-and-worktrees`), but needs none of them.
 
@@ -34,7 +34,7 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
   - **Milestone**: the items in a milestone, with its due date and progress. It starts on the current milestone (the open one due soonest) and a drop-down picks another.
   - **All**: everything on the board, up to 200 items a view.
 
-  The search box takes GitHub's project filter syntax (words, `label:bug`, `assignee:@me`). A PR that closes an issue on the board folds into that issue's row; one that closes no issue is a row of its own, and opens the ticket pane on the PR. The dashboard refreshes every five minutes while open.
+  The search box takes GitHub's project filter syntax (words, `label:bug`, `assignee:@me`). A PR that closes an issue on the board folds into that issue's row; one that closes no issue is a row of its own, and shows the PR's own ticket. The dashboard refreshes every five minutes while open.
 - `/factory refresh` reloads. The pane also refreshes every two minutes, and a few seconds after `gh pr`, `gh issue`, `gh stack`, `gh project` and `git push` commands.
 
 ## Settings

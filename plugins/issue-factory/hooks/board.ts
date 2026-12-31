@@ -216,7 +216,7 @@ async function fillStacks(run: Run, cfg: Config, snaps: readonly Snapshot[]) {
 
       return { o, r, h: s.pr!.base }
     },
-    i => `s${i}: repository(owner: $o${i}, name: $r${i}) { pullRequests(headRefName: $h${i}, first: 1) { nodes { number title state } } }`,
+    i => `s${i}: repository(owner: $o${i}, name: $r${i}) { pullRequests(headRefName: $h${i}, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number title state } } }`,
   ).catch(() => undefined)
   stacked.forEach((s, i) => {
     const below = res?.data?.[`s${i}`]?.pullRequests?.nodes?.[0]

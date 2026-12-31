@@ -69,7 +69,7 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const argv = e.argv.join(' ')
     fake.sent?.push(e.argv.find(a => a.startsWith('query=')) ?? '')
     if (argv.includes('rev-parse') || argv.includes('remote get-url')) {
@@ -180,7 +180,7 @@ test('the milestone view starts on the milestone due soonest', { options: BOARD_
   await ui.unmount()
 })
 
-test('pressing a row opens the ticket pane on its issue, or on a lone PR', { options: BOARD_OPTIONS }, async ($, on) => {
+test('pressing a row shows its ticket in the dashboard, and Back returns to the list', { options: BOARD_OPTIONS }, async ($, on) => {
   fakeGitHub(on, [])
   mock.store(on)
   mock.clock(on)
@@ -188,17 +188,24 @@ test('pressing a row opens the ticket pane on its issue, or on a lone PR', { opt
   await $.command.run({ ...RUN, command: 'factory', args: 'board' })
   const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   await board.press({ key: 'row:o/app#42' })
+  // The ticket is drawn in the dashboard itself, whatever the surface does with other tabs.
+  expect((await board.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  expect(await board.find({ key: 'board-back' })).toBeTruthy()
+  // The ticket pane follows the same issue.
   let ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
   expect((await ticket.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
   await ticket.unmount()
 
+  await board.press({ key: 'board-back' })
+  expect(await board.find({ key: 'row:o/lib#60' })).toBeTruthy()
   await board.press({ key: 'row:o/lib#60' })
-  ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
-  const all = (await texts(ticket)).join('\n')
+  const all = (await texts(board)).join('\n')
   expect(all).toContain('#60 Bump deps')
   expect(all).toContain('PR open')
   // A PR with no issue has no ticket stage.
   expect(all).toContain('– Ticket ready')
+  ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  expect((await texts(ticket)).join('\n')).toContain('#60 Bump deps')
   await ticket.unmount()
   await board.unmount()
 })
@@ -248,7 +255,8 @@ test('a stacked PR waits for the PR below, as the ticket pane does', { options: 
     status: { name: 'In Progress' },
     content: { __typename: 'PullRequest', ...P(61, { title: 'On top', baseRefName: '60-x' }), repository: { nameWithOwner: 'o/app' }, milestone: null },
   }
-  fakeGitHub(on, [], { items: [stacked] })
+  const sent: string[] = []
+  fakeGitHub(on, [], { items: [stacked], sent })
   const kept = new Map<string, unknown>([['reviewed:o/app#61', { sha: '6100000aaaaaaa', isClean: true }]])
   on('store.get', (_, e) => ({ value: kept.get(e.key) }))
   on('store.set', () => ({ value: undefined }))
@@ -259,6 +267,8 @@ test('a stacked PR waits for the PR below, as the ticket pane does', { options: 
   const all = (await texts(ui)).join('\n')
   // Reviewed, green and mergeable, but the PR below is open.
   expect(all).toContain('0 ready · 1 blocked')
+  // The newest PR from that branch, since a branch name can be reused.
+  expect(sent.find(q => q.includes('headRefName: $h0'))).toContain('orderBy: { field: CREATED_AT, direction: DESC }')
   await ui.unmount()
 })
 
@@ -274,9 +284,7 @@ test('a PR row whose issue is not listed opens that issue', { options: BOARD_OPT
   await $.command.run({ ...RUN, command: 'factory', args: 'board' })
   const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   await board.press({ key: 'row:o/app#70' })
-  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
-  expect((await ticket.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
-  await ticket.unmount()
+  expect((await board.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
   await board.unmount()
 })
 
@@ -361,4 +369,20 @@ test('a dashboard drawn after a reload polls again without /factory board', { op
   await clock.advance(300_000)
   expect(queries.length).toBeGreaterThan(0)
   await ui.unmount()
+})
+
+test('the ticket pane sends names as variables and asks for the newest PR below', { options: BOARD_OPTIONS }, async ($, on) => {
+  const sent: string[] = []
+  fakeGitHub(on, [], { sent })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const board = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await board.press({ key: 'row:o/app#42' })
+  await board.unmount()
+  const stack = sent.find(q => q.includes('stack: repository'))!
+  expect(stack).toContain('repository(owner: $so, name: $sr)')
+  expect(stack).toContain('baseRefName: $head')
+  expect(stack).not.toContain('"o"')
 })
