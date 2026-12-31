@@ -168,7 +168,13 @@ async function recordReview($: EngineInterface, repo: string, pr: number, sha: s
   const key = reviewedKey(repo, pr)
   const entry = { review, seq: ++seq, isWriting: true }
   recorded.set(key, entry)
-  await $.store.set(key, review)
+  try {
+    await $.store.set(key, review)
+  } catch (err) {
+    // Not saved: it must not stand over the store, nor show as recorded.
+    recorded.delete(key)
+    throw err
+  }
   // Numbered once written: a refresh that starts from now on reads it from the store.
   entry.seq = ++seq
   entry.isWriting = false
@@ -193,7 +199,11 @@ async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
   if (!snap?.pr) return 'No PR found for the issue the pane follows.'
   const shown = snap.pr.headSha
   const covered = sha && !shown.startsWith(sha) ? sha : shown
-  await recordReview($, snap.repo, snap.pr.number, covered, true)
+  try {
+    await recordReview($, snap.repo, snap.pr.number, covered, true)
+  } catch (err) {
+    return `Couldn't save the review: ${err instanceof Error ? err.message : String(err)}`
+  }
   void refresh($)
 
   return `Recorded an independent review of ${snap.repo}#${snap.pr.number} at ${covered.slice(0, 7)}.`
