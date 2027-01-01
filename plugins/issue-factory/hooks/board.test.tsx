@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { sortRows } from './board'
-import { boardCounts, boardQueries, currentMilestone, filterableMilestone } from './model'
+import { boardCounts, boardQueries, currentMilestone, DEFAULT_SECTIONS, filterableMilestone, parseSections } from './model'
 import type { BoardRow } from '../types'
 
 const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -65,6 +65,10 @@ type FakeOptions = {
   failIssue?: boolean
   /** Holds the ticket's PR query (for a PR row) until it resolves. */
   holdPr?: { gate?: Promise<void> }
+  /** What each search section's query returns, and the queries asked. */
+  searches?: string[]
+  /** Each command run through `gh` other than GraphQL (gh browse). */
+  commands?: string[]
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -92,6 +96,21 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
     if (argv.includes('pullRequests(headRefName: $h0')) {
       // The PR below a stacked one: still open.
       return ok({ s0: { pullRequests: { nodes: [{ number: 60, title: 'Bump deps', state: 'OPEN' }] } } })
+    }
+    if (argv.includes('search(type: ISSUE')) {
+      fake.searches?.push(e.argv.find(a => a.startsWith('q='))!.slice(2))
+      // Any repo: a PR in a repo outside the board's, and an issue.
+      const nodes = [
+        { ...P(90, { title: 'Review me' }), __typename: 'PullRequest', repository: { nameWithOwner: 'x/elsewhere' }, milestone: null },
+        { ...(ITEMS[2]!.content as object) },
+      ]
+
+      return ok({ search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } })
+    }
+    if (argv.startsWith('gh browse')) {
+      fake.commands?.push(argv)
+
+      return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv.includes('items(first: 50')) {
       queries.push(e.argv.find(a => a.startsWith('q='))!.slice(2))
@@ -234,7 +253,7 @@ test('with no board set, the dashboard says which settings to set', async ($, on
 })
 
 test('board queries, counts, the current milestone and row order', () => {
-  const f = { text: '', repo: '', view: 'recent', milestone: '' } as const
+  const f = { section: 'Board', text: '', repo: '', view: 'recent', milestone: '' } as const
   const now = Date.parse('2027-01-15T12:00:00Z')
   expect(boardQueries(f, now)).toEqual(['is:open', 'is:closed closed:>=2027-01-01'])
   expect(boardQueries({ ...f, view: 'milestone' }, now)).toEqual([])
@@ -559,4 +578,161 @@ test('a refresh that fails after the ticket moved on fetches the issue now follo
   expect(all).toContain('#60 Bump deps')
   expect(all).not.toContain("Couldn't load")
   await ticket.unmount()
+})
+
+const WIDE = { ...BOARD, props: { ...BOARD.props, bodyColumns: 160 } }
+
+test('sections: tabs of saved searches across any repo, beside the board', { options: BOARD_OPTIONS }, async ($, on) => {
+  const searches: string[] = []
+  fakeGitHub(on, [], { searches })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  // The board first, then the default sections, numbered for their keys.
+  expect((await ui.find({ key: 'tab:Board' }))).toBeTruthy()
+  expect(JSON.stringify(await ui.find({ key: 'tab:Needs my review' }))).toContain('"hotkey":"3"')
+  await ui.press({ key: 'tab:Needs my review' })
+  // The repos setting narrows the search on GitHub's side too.
+  expect(searches).toEqual(['is:pr is:open review-requested:@me repo:o/app repo:o/lib'])
+  const all = (await texts(ui)).join('\n')
+  // A search reaches past the board's repos, so the `repos` setting narrows it: x/elsewhere is out.
+  expect(all).toContain('app#43')
+  expect(all).not.toContain('elsewhere#90')
+  // Board-only controls go.
+  expect(await ui.find({ key: 'view' })).toBeUndefined()
+  searches.length = 0
+  await ui.input({ key: 'search', text: 'export' })
+  expect(searches).toEqual(['is:pr is:open review-requested:@me repo:o/app repo:o/lib export'])
+  await ui.unmount()
+})
+
+test('with no repos set, a section lists any repo, and no board means no Board tab', async ($, on) => {
+  fakeGitHub(on, [], { searches: [] })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect(await ui.find({ key: 'tab:Board' })).toBeUndefined()
+  expect(await ui.find({ key: 'tab:My PRs' })).toBeTruthy()
+  expect((await texts(ui)).join('\n')).toContain('elsewhere#90 PR')
+  await ui.unmount()
+})
+
+test('split view: at 120 columns and wider the list stays beside the ticket', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...WIDE, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).toContain('Select a row')
+  await ui.press({ key: 'row:o/app#42' })
+  expect(await ui.find({ key: 'row:o/app#43' })).toBeTruthy()
+  expect(await ui.find({ key: 'board-back' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /Add CSV export/ }))?.text).toContain('#42')
+  await ui.unmount()
+})
+
+for (const [layout, view] of [['narrow', BOARD], ['wide', WIDE]] as const) {
+  test(`keys, ${layout}: j twice leaves the ticket closed, Enter opens the third row, o opens it in the browser`, { options: BOARD_OPTIONS }, async ($, on) => {
+    const commands: string[] = []
+    fakeGitHub(on, [], { commands })
+    mock.store(on)
+    mock.clock(on)
+    await $.session.start(SESSION)
+    await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+    const ui = await $.ui.mount({ ...view, surface: 'terminal' })
+    const order = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => k?.startsWith('row:'))
+    expect(order.length).toBe(3)
+    expect(JSON.stringify(await ui.find({ key: 'key-down' }))).toContain('"hotkey":"j"')
+    await ui.press({ key: 'key-down' })
+    await ui.press({ key: 'key-down' })
+    const third = (await ui.findAll({ type: 'Button' })).find(b => b.key === order[2])
+    expect(third?.text.startsWith('▸')).toBe(true)
+    // Moving only selects: no ticket opens, and nothing is followed.
+    expect(await ui.find({ type: 'Text', text: /^#\d+ / })).toBeUndefined()
+    const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+    expect((await texts(ticket)).join('\n')).toContain('No issue yet')
+    await ticket.unmount()
+    // Enter presses the row holding the focus ring, which j moved to the marked row. (A mounted
+    // drawing doesn't report the ring, so the test presses the marked row itself.)
+    await ui.press({ key: order[2]! })
+    // The fake answers every ticket with #42's data, so the number says which row opened.
+    expect((await ui.find({ type: 'Text', text: /^#43 / }))).toBeTruthy()
+    // Narrow, the ticket replaces the list and carries o itself; wide, the list's o acts on the row.
+    await ui.press({ key: view === BOARD ? 'qa-open' : 'key-open' })
+    expect(commands).toEqual(['gh browse 43 -R o/app'])
+    if (view === BOARD) expect(JSON.stringify(await ui.find({ key: 'qa-open' }))).toContain('"hotkey":"o"')
+    await ui.unmount()
+  })
+}
+
+test('a first load shows the view it loaded, with no stale banner', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [])
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).not.toContain('showing the previous one')
+  await ui.unmount()
+})
+
+test('switching tabs starts the selection again at the first row', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], { searches: [] })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'key-down' })
+  await ui.press({ key: 'tab:My PRs' })
+  const rows = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('row:'))
+  expect(rows[0]?.text.startsWith('▸')).toBe(true)
+  await ui.unmount()
+})
+
+test('quick actions: open in the browser, copy the branch and the URL, nothing written', { options: BOARD_OPTIONS }, async ($, on) => {
+  const commands: string[] = []
+  const sent: string[] = []
+  fakeGitHub(on, [], { commands, sent })
+  mock.store(on)
+  mock.clock(on)
+  const copied: string[] = []
+  on('ui.copy', (_, e) => {
+    copied.push(e.text)
+
+    return { value: { isCopied: true } }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  // The first row is selected: app#42, whose PR #51 has the branch 51-x.
+  await ui.press({ key: 'key-open' })
+  await ui.press({ key: 'key-branch' })
+  await ui.press({ key: 'key-url' })
+  expect(commands).toEqual(['gh browse 42 -R o/app'])
+  // The row's own address, as GitHub gave it (the fake's is short).
+  expect(copied).toEqual(['51-x', 'u42'])
+  // Read-only: no GraphQL mutation was sent.
+  expect(sent.some(q => /\bmutation\b/.test(q))).toBe(false)
+  await ui.unmount()
+
+  // The ticket pane's own quick actions carry the keys; the dashboard's copy of the ticket doesn't.
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  expect(JSON.stringify(await ticket.find({ key: 'qa-open' }))).toContain('"hotkey":"o"')
+  await ticket.unmount()
+})
+
+test('sections parse from the setting', () => {
+  expect(parseSections('')).toEqual(DEFAULT_SECTIONS)
+  expect(parseSections(' Bugs = is:issue label:bug ; Mine=author:@me;bad; =x; Board=is:open; Bugs=again')).toEqual([
+    { name: 'Bugs', query: 'is:issue label:bug' },
+    { name: 'Mine', query: 'author:@me' },
+  ])
 })

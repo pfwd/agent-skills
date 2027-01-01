@@ -60,6 +60,12 @@
       "description": "Comma-separated owner/name repos the dashboard's repo drop-down offers and lists. Empty, every repo with an item on the board.",
       "default": ""
     },
+    "sections": {
+      "type": "string",
+      "title": "Dashboard sections",
+      "description": "The dashboard's tabs of saved GitHub searches, as Name=query pairs separated by semicolons, e.g. My PRs=is:pr is:open author:@me; Bugs=is:issue is:open label:bug. Empty, the defaults: My PRs, Needs my review, Involved and Assigned.",
+      "default": ""
+    },
     "holdMarkers": {
       "type": "string",
       "title": "Hold markers",

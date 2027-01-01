@@ -1,11 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
-import type { BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
-import { fetchBoard } from './board'
+import type { Board, BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
+import { fetchBoard, fetchSearch } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
-import { boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
+import { BOARD_SECTION, boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
 import type { Config, StageState } from './model'
 
 const PANE = 'issue-factory'
@@ -15,14 +15,17 @@ const POLL_MS = 120_000
 const BOARD = 'issue-factory-board'
 const BOARD_TITLE = 'Issue board'
 const BOARD_POLL_MS = 300_000
+/** From this width the dashboard draws the list and the selected ticket side by side. */
+const SPLIT_COLUMNS = 120
 
 // Change a tag when that value's fields change: it declines what an earlier version stored.
 const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-2' })
 const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-2' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
-const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-2' })
-const NO_FILTER: BoardFilter = { text: '', repo: '', view: 'recent', milestone: '' }
-const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-1' })
+const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-3' })
+const NO_FILTER: BoardFilter = { section: '', text: '', repo: '', view: 'recent', milestone: '' }
+const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-2' })
+const selectedAtom = atom({ plugin: 'issue-factory', key: 'boardSelected' } as const, null, { shape: 'board-selected-1' })
 const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
 const detailAtom = atom({ plugin: 'issue-factory', key: 'boardDetail' } as const, null, { shape: 'board-detail-2' })
 
@@ -242,11 +245,14 @@ async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
 // The dashboard. Its filter, like the target, is kept here as last written, since a dispatch
 // reads `$.state` as it stood when the dispatch began.
 let latestFilter: BoardFilter | undefined
+/** The board last written, for moving the focus ring to its first row. */
+let latestBoard: Board | undefined
 let boardInFlight: Promise<void> | undefined
 let isBoardOpen = false
 
 const currentFilter = async ($: EngineInterface): Promise<BoardFilter> => latestFilter ?? (await read($, filterAtom)) ?? NO_FILTER
 const sameFilter = (a: BoardFilter, b: BoardFilter) =>
+  a.section === b.section &&
   a.text === b.text && a.repo === b.repo && a.view === b.view && a.milestone === b.milestone
 
 /** The review a PR has, as the ticket pane records it (this copy's own record first). */
@@ -263,11 +269,24 @@ async function refreshBoard($: EngineInterface): Promise<void> {
     try {
       // Fetch until the filter fetched is still the one set, so a change mid-fetch is never lost.
       for (let round = 0; round < 3; round++) {
-        const filter = await currentFilter($)
+        // The tab as shown: a stored filter with none, or a dropped one, means the first tab.
+        const stored = await currentFilter($)
+        const filter = { ...stored, section: sectionOf(stored) }
         fetching = filter
         await $.state.set(boardStatusRef, { isLoading: true })
-        const board = await fetchBoard(runner($), cfg, filter, (repo, pr) => reviewOf($, repo, pr), Date.now())
-        if (!sameFilter(filter, await currentFilter($))) continue
+        const section = sectionOf(filter)
+        const search = cfg.sections.find(x => x.name === section)
+        const lookup = (repo: string, pr: number) => reviewOf($, repo, pr)
+        const board =
+          section === BOARD_SECTION
+            ? await fetchBoard(runner($), cfg, filter, lookup, Date.now())
+            : search
+              ? await fetchSearch(runner($), cfg, filter, search, lookup, Date.now())
+              : undefined
+        if (!board) throw new Error('No board or search section is set: see /config.')
+        const now = await currentFilter($)
+        if (!sameFilter(filter, { ...now, section: sectionOf(now) })) continue
+        latestBoard = board
         await update($, boardAtom, () => board)
         await $.state.set(boardStatusRef, { isLoading: false })
 
@@ -277,7 +296,8 @@ async function refreshBoard($: EngineInterface): Promise<void> {
       $.clock.after(0, () => refreshBoard($))
     } catch (err) {
       // A fetch for a filter since changed failed: fetch the current one rather than blame it.
-      if (fetching && !sameFilter(fetching, await currentFilter($))) {
+      const now = await currentFilter($)
+      if (fetching && !sameFilter(fetching, { ...now, section: sectionOf(now) })) {
         await $.state.set(boardStatusRef, { isLoading: false })
         $.clock.after(0, () => refreshBoard($))
       } else {
@@ -292,11 +312,78 @@ async function refreshBoard($: EngineInterface): Promise<void> {
 }
 
 async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
+  // Another tab or filter lists other rows: the selection starts again at the first.
+  await select($, null)
   const next = { ...(await currentFilter($)), ...patch }
   latestFilter = next
   await update($, filterAtom, () => next)
   await refreshBoard($)
+  // On a tab change the ring goes to the first row with the marker, so Enter opens the row
+  // marked. Not for a drop-down or the search box, where the person is still working; and not
+  // if another change came since, which has moved on.
+  const first = latestBoard?.rows[0]
+  // Only onto the new tab's rows: a failed fetch leaves the previous tab's board in place.
+  const isLoaded = latestBoard?.filter.section === sectionOf(next)
+  if (patch.section !== undefined && latestFilter === next && isLoaded && first) {
+    await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
+  }
 }
+
+/** The dashboard's tabs: the board's, when one is set, then the search sections. */
+function sections(): string[] {
+  return [...(cfg.boardOwner && cfg.boardNumber ? [BOARD_SECTION] : []), ...cfg.sections.map(x => x.name)]
+}
+
+/** The tab a filter shows: its own, or the first when that tab no longer exists. */
+function sectionOf(filter: BoardFilter): string {
+  const all = sections()
+
+  return all.includes(filter.section) ? filter.section : (all[0] ?? '')
+}
+
+const rowKey = (r: { repo: string; number: number }) => `row:${r.repo}#${r.number}`
+
+// The selected row, as last written.
+let latestSelected: string | null | undefined
+
+async function select($: EngineInterface, key: string | null) {
+  latestSelected = key
+  await update($, selectedAtom, () => key)
+}
+
+/** Moves the selection by `by` rows and the focus ring with it, so Enter opens it. */
+async function moveSelection($: EngineInterface, by: number) {
+  const rows = (await read($, boardAtom))?.rows ?? []
+  if (!rows.length) return
+  const current = latestSelected !== undefined ? latestSelected : await read($, selectedAtom)
+  const at = rows.findIndex(r => rowKey(r) === current)
+  // With none chosen, the first row is the one marked, so a move starts from it.
+  const next = rows[Math.min(rows.length - 1, Math.max(0, (at < 0 ? 0 : at) + by))]!
+  await select($, rowKey(next))
+  await $.ui.focus({ requestId: BOARD, key: rowKey(next) }).catch(() => undefined)
+}
+
+async function selectedRow($: EngineInterface): Promise<BoardRow | undefined> {
+  const rows = (await read($, boardAtom))?.rows ?? []
+  const current = latestSelected !== undefined ? latestSelected : await read($, selectedAtom)
+
+  return rows.find(r => rowKey(r) === current) ?? rows[0]
+}
+
+/** Opens an issue or PR in the browser, through `gh`, which knows the signed-in host. */
+async function openInBrowser($: EngineInterface, repo: string, number: number) {
+  const out = await $.process.run(['gh', 'browse', String(number), '-R', repo]).catch((err: unknown) => ({ exitCode: 1, stderr: String(err) }))
+  if (out.exitCode !== 0) $.ui.toast(`Couldn't open ${repo}#${number}: ${out.stderr.trim().split('\n')[0] ?? ''}`)
+}
+
+async function copyText($: EngineInterface, text: string, what: string) {
+  const copied = await $.ui.copy({ text })
+  $.ui.toast(copied.isCopied ? `Copied ${what}: ${text}` : `Couldn't copy ${what}`)
+}
+
+/** A row's address as GitHub gave it, so it names the right host. */
+const urlOf = (r: { repo: string; number: number; isPr?: boolean; url?: string }) =>
+  r.url || `https://github.com/${r.repo}/${r.isPr ? 'pull' : 'issues'}/${r.number}`
 
 async function openBoard($: EngineInterface) {
   // /factory board always lands on the list.
@@ -330,12 +417,17 @@ async function setDetail($: EngineInterface, key: string | null) {
 }
 
 /** The ticket, as the ticket pane draws it and the dashboard draws a row's. */
-async function ticketView($: EngineInterface, e: RenderInput<'Pane'>) {
+/**
+ * The ticket, as the ticket pane draws it and the dashboard draws a row's. `keys` gives its quick
+ * actions their hotkeys (the dashboard has its own); `columns` is the width it draws into.
+ */
+async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { keys?: boolean; columns?: number } = {}) {
   const { Box, Text, Button, Link } = $.ui.resolve(e)
   const target = await read($, targetAtom)
   const snap = await read($, snapAtom)
   const { value: status } = await $.state.get(statusRef)
-  const cols = Math.max(20, e.props.bodyColumns ?? 60)
+  const cols = Math.max(20, opts.columns ?? e.props.bodyColumns ?? 60)
+  const keys = opts.keys ?? true
   const clip = (s: string, n = cols) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
 
   if (!target) {
@@ -506,6 +598,11 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>) {
         <Link key="issue" href={snap.url} label="Issue" />
         {pr ? <Link key="pr" href={pr.url} label="PR" /> : null}
       </Box>
+      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+        <Button key="qa-open" plain hotkey={keys ? 'o' : undefined} label="open in browser" onPress={() => openInBrowser($, snap.repo, snap.number)} />
+        {pr ? <Button key="qa-branch" plain hotkey={keys ? 'c' : undefined} label="copy branch" onPress={() => copyText($, pr.head, 'the branch')} /> : null}
+        <Button key="qa-url" plain hotkey={keys ? 'y' : undefined} label="copy URL" onPress={() => copyText($, snap.url, 'the URL')} />
+      </Box>
       <Text dimColor>
         Updated {ageText}
         {status?.error ? ` · last refresh failed: ${clip(status.error, cols - 30)}` : ''}
@@ -661,37 +758,10 @@ export const register: Register = (on, options) => {
     if (!status?.isLoading && !status?.error && (!board || Date.now() - board.fetchedAt > BOARD_POLL_MS)) {
       $.clock.after(0, () => refreshBoard($))
     }
-
-    const detail = await read($, detailAtom)
-    if (detail) {
-      const { Box: DBox, Button: DButton, Text: DText } = $.ui.resolve(e)
-      const followed = await read($, targetAtom)
-      const drawn = await read($, snapAtom)
-      const { value: ticketStatus } = await $.state.get(statusRef)
-      // Only the pressed row's own ticket: once the ticket follows the row, draw it unless the
-      // snapshot is still another issue's. With none yet, the ticket view says it's loading, or
-      // shows the error and Retry when the fetch failed.
-      const isFollowed = !!followed && `${followed.repo}#${followed.number}` === detail
-      const isShown = isFollowed && (!drawn || `${drawn.repo}#${drawn.number}` === detail)
-      // Followed but holding another issue's snapshot, with no fetch running: fetch the row's.
-      if (!isShown && isFollowed && !ticketStatus?.isLoading && !ticketStatus?.error) {
-        $.clock.after(0, () => refresh($))
-      }
-
-      return (
-        <DBox flexDirection="column">
-          <DButton key="board-back" label="← Board" onPress={() => closeTicket($)} />
-          <DBox marginTop={1} flexDirection="column">
-            {isShown ? await ticketView($, e) : <DText dimColor>Loading {detail}…</DText>}
-            {/* The error and Retry are the pressed row's only once the ticket follows it. */}
-            {!isShown && isFollowed && ticketStatus?.error ? <DText color="error">Couldn't load: {ticketStatus.error}</DText> : null}
-            {!isShown && isFollowed && !ticketStatus?.isLoading ? <DButton key="retry" label="Retry" onPress={() => refresh($)} /> : null}
-          </DBox>
-        </DBox>
-      )
-    }
-    const isStale = !!board && !!board.filter && !sameFilter(board.filter, filter)
     const cols = Math.max(30, e.props.bodyColumns ?? 80)
+    // Wide enough, the list and the selected ticket side by side, as gh-dash's preview.
+    const isSplit = cols >= SPLIT_COLUMNS
+    const listCols = isSplit ? Math.floor(cols * 0.5) : cols
     const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
     const heading = (s: string) => (
       <Box marginTop={1}>
@@ -701,16 +771,49 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    if (!cfg.boardOwner || !cfg.boardNumber) {
+    const detail = await read($, detailAtom)
+    /** The pressed row's ticket, once the ticket pane follows it; until then, loading. */
+    const ticketOf = async (key: string) => {
+      const followed = await read($, targetAtom)
+      const drawn = await read($, snapAtom)
+      const { value: ticketStatus } = await $.state.get(statusRef)
+      // Only the pressed row's own ticket: once the ticket follows the row, draw it unless the
+      // snapshot is still another issue's. With none yet, the ticket view says it's loading, or
+      // shows the error and Retry when the fetch failed.
+      const isFollowed = !!followed && `${followed.repo}#${followed.number}` === key
+      const isShown = isFollowed && (!drawn || `${drawn.repo}#${drawn.number}` === key)
+      // Followed but holding another issue's snapshot, with no fetch running: fetch the row's.
+      if (!isShown && isFollowed && !ticketStatus?.isLoading && !ticketStatus?.error) {
+        $.clock.after(0, () => refresh($))
+      }
+
       return (
         <Box flexDirection="column">
-          <Text>No project board is set.</Text>
-          <Text dimColor>Set boardOwner (an organisation or user) and boardNumber in /config, then /factory board.</Text>
+          {/* Side by side the list holds o/c/y; a ticket that replaces it carries them itself. */}
+          {isShown ? await ticketView($, e, { keys: !isSplit, columns: isSplit ? cols - listCols - 2 : cols }) : <Text dimColor>Loading {key}…</Text>}
+          {/* The error and Retry are the pressed row's only once the ticket follows it. */}
+          {!isShown && isFollowed && ticketStatus?.error ? <Text color="error">Couldn't load: {ticketStatus.error}</Text> : null}
+          {!isShown && isFollowed && !ticketStatus?.isLoading ? <Button key="retry" label="Retry" onPress={() => refresh($)} /> : null}
         </Box>
       )
     }
 
+    // Narrow, a ticket replaces the list, with Back.
+    if (detail && !isSplit) {
+      return (
+        <Box flexDirection="column">
+          <Button key="board-back" label="← Board" onPress={() => closeTicket($)} />
+          <Box marginTop={1}>{await ticketOf(detail)}</Box>
+        </Box>
+      )
+    }
+
+    const tabs = sections()
+    const section = sectionOf(filter)
+    const isBoard = section === BOARD_SECTION
+    const isStale = !!board && !!board.filter && !sameFilter(board.filter, { ...filter, section })
     const rows = board?.rows ?? []
+    const selected = (await read($, selectedAtom)) ?? (rows[0] ? rowKey(rows[0]) : null)
     const counts = boardCounts(rows)
     const repos = board?.repos ?? cfg.repos
     const short = (repo: string) => (repos.length > 1 || !repos.includes(repo) ? repo.split('/')[1] ?? repo : '')
@@ -730,11 +833,39 @@ export const register: Register = (on, options) => {
     }
     const v = counts.verdicts
     const age = board ? Math.round((Date.now() - board.fetchedAt) / 60_000) : 0
+    const onRow = async (act: (r: BoardRow) => Promise<void>) => {
+      const r = await selectedRow($)
+      if (r) await act(r)
+    }
 
-    return (
+    if (!tabs.length) {
+      return (
+        <Box flexDirection="column">
+          <Text>Nothing to list yet.</Text>
+          <Text dimColor>Set boardOwner (an organisation or user) and boardNumber in /config, or add sections.</Text>
+        </Box>
+      )
+    }
+
+    const list = (
       <Box flexDirection="column">
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          {tabs.slice(0, 9).map((t, i) => (
+            <Button
+              key={`tab:${t}`}
+              plain
+              hotkey={String(i + 1)}
+              variant={t === section ? 'primary' : undefined}
+              label={t === section ? `[${t}]` : t}
+              onPress={() => setFilter($, { section: t, milestone: '' })}
+            />
+          ))}
+        </Box>
+        {!cfg.boardOwner || !cfg.boardNumber ? (
+          <Text dimColor>Set boardOwner (an organisation or user) and boardNumber in /config to add the project board.</Text>
+        ) : null}
         <Text weight="bold">
-          {board?.title || 'Project board'}
+          {board?.title || section}
           <Text dimColor>
             {' '}
             · {rows.length} {rows.length === 1 ? 'item' : 'items'}
@@ -751,18 +882,20 @@ export const register: Register = (on, options) => {
             options={[{ value: '', label: 'All repos' }, ...repos.map(r => ({ value: r, label: r }))]}
             onSelect={repo => setFilter($, { repo, milestone: '' })}
           />
-          <Select
-            key="view"
-            label="View"
-            value={filter.view}
-            options={[
-              { value: 'recent', label: `Last ${RECENT_DAYS} days` },
-              { value: 'milestone', label: 'Milestone' },
-              { value: 'all', label: 'All' },
-            ]}
-            onSelect={view => setFilter($, { view: view === 'milestone' || view === 'all' ? view : 'recent' })}
-          />
-          {filter.view === 'milestone' && titles.length ? (
+          {isBoard ? (
+            <Select
+              key="view"
+              label="View"
+              value={filter.view}
+              options={[
+                { value: 'recent', label: `Last ${RECENT_DAYS} days` },
+                { value: 'milestone', label: 'Milestone' },
+                { value: 'all', label: 'All' },
+              ]}
+              onSelect={view => setFilter($, { view: view === 'milestone' || view === 'all' ? view : 'recent' })}
+            />
+          ) : null}
+          {isBoard && filter.view === 'milestone' && titles.length ? (
             <Select
               key="milestone"
               label="Milestone"
@@ -773,7 +906,7 @@ export const register: Register = (on, options) => {
           ) : null}
         </Box>
 
-        {filter.view === 'milestone' ? (
+        {isBoard && filter.view === 'milestone' ? (
           shown ? (
             <Text>
               Milestone <Text weight="bold">{shown}</Text>
@@ -789,7 +922,7 @@ export const register: Register = (on, options) => {
 
         {isStale ? (
           <Text color="warning">
-            {status?.error ? `Couldn't load this view (${clip(status.error, cols - 40)}): ` : 'Loading this view: '}
+            {status?.error ? `Couldn't load this view (${clip(status.error, listCols - 40)}): ` : 'Loading this view: '}
             showing the previous one.
           </Text>
         ) : null}
@@ -809,10 +942,12 @@ export const register: Register = (on, options) => {
         {rows.slice(0, 150).map(r => {
           const name = `${short(r.repo)}#${r.number}${r.isPr ? ' PR' : ''}`
           const tail = `${r.stage}${r.milestone && filter.view !== 'milestone' ? ` · ${r.milestone}` : ''}`
+          const isSelected = rowKey(r) === selected
 
           return (
-            <Button key={`row:${r.repo}#${r.number}`} plain onPress={() => openTicket($, r)}>
-              <Text dimColor={r.state !== 'OPEN'}>{name}</Text> {clip(r.title, Math.max(12, cols - name.length - tail.length - 22))}{' '}
+            <Button key={rowKey(r)} plain onPress={() => select($, rowKey(r)).then(() => openTicket($, r))}>
+              {isSelected ? '▸ ' : '  '}
+              <Text dimColor={r.state !== 'OPEN'}>{name}</Text> {clip(r.title, Math.max(12, listCols - name.length - tail.length - 24))}{' '}
               <Text dimColor>{tail}</Text>
               {verdict[r.verdict].text ? <Text color={verdict[r.verdict].color}> {verdict[r.verdict].text}</Text> : null}
             </Button>
@@ -821,12 +956,31 @@ export const register: Register = (on, options) => {
         {rows.length > 150 ? <Text dimColor>…and {rows.length - 150} more: narrow the filter.</Text> : null}
         {board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
 
-        <Box marginTop={1} flexDirection="row" gap={1}>
-          <Button key="board-refresh" label={status?.isLoading ? 'Refreshing…' : 'Refresh'} onPress={() => refreshBoard($)} />
-          <Text dimColor>
-            {board ? `Updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
-            {status?.error ? ` · ${clip(status.error, cols - 20)}` : ''}
-          </Text>
+        <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button key="key-down" plain hotkey="j" label="down" onPress={() => moveSelection($, 1)} />
+          <Button key="key-up" plain hotkey="k" label="up" onPress={() => moveSelection($, -1)} />
+          <Button key="key-open" plain hotkey="o" label="open in browser" onPress={() => onRow(r => openInBrowser($, r.repo, r.number))} />
+          <Button key="key-branch" plain hotkey="c" label="copy branch" onPress={() => onRow(r => (r.branch ? copyText($, r.branch, 'the branch') : Promise.resolve($.ui.toast(`${r.repo}#${r.number} has no PR branch`))))} />
+          <Button key="key-url" plain hotkey="y" label="copy URL" onPress={() => onRow(r => copyText($, urlOf(r), 'the URL'))} />
+          <Button key="board-refresh" plain hotkey="r" label={status?.isLoading ? 'refreshing…' : 'refresh'} onPress={() => refreshBoard($)} />
+          <Button key="key-search" plain hotkey="s" label="search" onPress={() => $.ui.focus({ requestId: BOARD, key: 'search' }).then(() => undefined)} />
+        </Box>
+        <Text dimColor>
+          Enter opens the selected row · {board ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
+          {status?.error ? ` · ${clip(status.error, listCols - 30)}` : ''}
+        </Text>
+      </Box>
+    )
+
+    if (!isSplit) return list
+
+    return (
+      <Box flexDirection="row" gap={2}>
+        <Box width={listCols} flexDirection="column">
+          {list}
+        </Box>
+        <Box flexGrow={1} flexDirection="column">
+          {detail ? await ticketOf(detail) : <Text dimColor>Select a row (j/k, Enter) to see its ticket here.</Text>}
         </Box>
       </Box>
     )
