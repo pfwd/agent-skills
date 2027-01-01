@@ -56,8 +56,10 @@ export type PullRequest = {
   checks: string | null
   failing: string[]
   pending: string[]
-  /** Every check on the head, in GitHub's order. */
+  /** Every check on the head, in GitHub's order (empty where the query didn't ask for them). */
   checkList: Check[]
+  /** The repo the PR is in, when the query gave it (a PR may close an issue in another repo). */
+  repo?: string
   unresolved: Thread[]
   hasTesting: boolean
   closesIssue: boolean

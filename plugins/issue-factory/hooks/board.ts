@@ -1,6 +1,6 @@
 // Reads a GitHub Projects board for the dashboard: its items, their PRs and the repos' milestones.
 import type { Board, BoardFilter, BoardRow, Milestone, Snapshot } from '../types'
-import { graphql, PR_FIELDS, REF, single, toPr, toRef } from './github'
+import { graphql, PR_ROW_FIELDS, REF, single, toPr, toRef } from './github'
 import type { Run } from './github'
 import { boardQueries, boardRow, currentMilestone, filterableMilestone, REPO, STAGE_ORDER } from './model'
 import type { Config, Section } from './model'
@@ -35,7 +35,7 @@ query($o: String!, $n: Int!, $q: String!, $after: String) {
     }
   } } }
 }
-${PR_FIELDS}`
+${PR_ROW_FIELDS}`
 
 const REPOS_QUERY = `
 query($o: String!, $n: Int!, $after: String) {
@@ -226,7 +226,7 @@ query($q: String!, $after: String) {
     }
   }
 }
-${PR_FIELDS}`
+${PR_ROW_FIELDS}`
 
 /** Pages of a search, so one refresh stays bounded. */
 const SEARCH_PAGES = 2
