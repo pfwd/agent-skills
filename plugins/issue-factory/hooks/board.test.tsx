@@ -594,7 +594,8 @@ test('sections: tabs of saved searches across any repo, beside the board', { opt
   expect((await ui.find({ key: 'tab:Board' }))).toBeTruthy()
   expect(JSON.stringify(await ui.find({ key: 'tab:Needs my review' }))).toContain('"hotkey":"3"')
   await ui.press({ key: 'tab:Needs my review' })
-  expect(searches).toEqual(['is:pr is:open review-requested:@me'])
+  // The repos setting narrows the search on GitHub's side too.
+  expect(searches).toEqual(['is:pr is:open review-requested:@me repo:o/app repo:o/lib'])
   const all = (await texts(ui)).join('\n')
   // A search reaches past the board's repos, so the `repos` setting narrows it: x/elsewhere is out.
   expect(all).toContain('app#43')
@@ -603,7 +604,7 @@ test('sections: tabs of saved searches across any repo, beside the board', { opt
   expect(await ui.find({ key: 'view' })).toBeUndefined()
   searches.length = 0
   await ui.input({ key: 'search', text: 'export' })
-  expect(searches).toEqual(['is:pr is:open review-requested:@me export'])
+  expect(searches).toEqual(['is:pr is:open review-requested:@me repo:o/app repo:o/lib export'])
   await ui.unmount()
 })
 
@@ -635,23 +636,61 @@ test('split view: at 120 columns and wider the list stays beside the ticket', { 
   await ui.unmount()
 })
 
-test('keys: j and k move the selection, and in split view the ticket follows it', { options: BOARD_OPTIONS }, async ($, on) => {
+test('keys: j twice then Enter opens the third row, and o then opens it in the browser', { options: BOARD_OPTIONS }, async ($, on) => {
+  const commands: string[] = []
+  fakeGitHub(on, [], { commands })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  for (const view of [BOARD, WIDE]) {
+    const ui = await $.ui.mount({ ...view, surface: 'terminal' })
+    const order = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => k?.startsWith('row:'))
+    expect(JSON.stringify(await ui.find({ key: 'key-down' }))).toContain('"hotkey":"j"')
+    await ui.press({ key: 'key-down' })
+    await ui.press({ key: 'key-down' })
+    const third = (await ui.findAll({ type: 'Button' })).find(b => b.key === order[2])
+    expect(third?.text.startsWith('▸')).toBe(true)
+    // Enter presses the row holding the focus ring, which j moved to the marked row. (A mounted
+    // drawing doesn't report the ring, so the test presses the marked row itself.)
+    await ui.press({ key: order[2]! })
+    // The fake answers every ticket with #42's data, so the number says which row opened.
+    expect((await texts(ui)).join('\n')).toContain('#43 ')
+    // Narrow, the ticket replaces the list and carries o itself; wide, the list's o acts on the row.
+    commands.length = 0
+    await ui.press({ key: view === BOARD ? 'qa-open' : 'key-open' })
+    expect(commands).toEqual(['gh browse 43 -R o/app'])
+    if (view === BOARD) {
+      expect(JSON.stringify(await ui.find({ key: 'qa-open' }))).toContain('"hotkey":"o"')
+      await ui.press({ key: 'board-back' })
+    }
+    await ui.unmount()
+  }
+})
+
+test('a first load shows the view it loaded, with no stale banner', { options: BOARD_OPTIONS }, async ($, on) => {
   fakeGitHub(on, [])
   mock.store(on)
   mock.clock(on)
   await $.session.start(SESSION)
   await $.command.run({ ...RUN, command: 'factory', args: 'board' })
-  const ui = await $.ui.mount({ ...WIDE, surface: 'terminal' })
-  const order = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => k?.startsWith('row:'))
-  expect(JSON.stringify(await ui.find({ key: 'key-down' }))).toContain('"hotkey":"j"')
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).not.toContain('showing the previous one')
+  await ui.unmount()
+})
+
+test('switching tabs starts the selection again at the first row', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], { searches: [] })
+  mock.store(on)
+  mock.clock(on)
+  on('ui.focus', () => ({ value: {} }))
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   await ui.press({ key: 'key-down' })
-  await ui.press({ key: 'key-down' })
-  await ui.press({ key: 'key-up' })
-  // From the first row: down, down, up, the second.
-  const second = order[1]!
-  const marked = (await ui.findAll({ type: 'Button' })).find(b => b.key === second)
-  expect(marked?.text.startsWith('▸')).toBe(true)
-  expect((await texts(ui)).join('\n')).toContain(second === 'row:o/lib#60' ? '#60 Bump deps' : 'Add CSV export')
+  await ui.press({ key: 'tab:My PRs' })
+  const rows = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('row:'))
+  expect(rows[0]?.text.startsWith('▸')).toBe(true)
   await ui.unmount()
 })
 
@@ -676,7 +715,8 @@ test('quick actions: open in the browser, copy the branch and the URL, nothing w
   await ui.press({ key: 'key-branch' })
   await ui.press({ key: 'key-url' })
   expect(commands).toEqual(['gh browse 42 -R o/app'])
-  expect(copied).toEqual(['51-x', 'https://github.com/o/app/issues/42'])
+  // The row's own address, as GitHub gave it (the fake's is short).
+  expect(copied).toEqual(['51-x', 'u42'])
   // Read-only: no GraphQL mutation was sent.
   expect(sent.some(q => /\bmutation\b/.test(q))).toBe(false)
   await ui.unmount()

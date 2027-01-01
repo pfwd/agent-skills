@@ -37,7 +37,7 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
   The search box takes GitHub's project filter syntax (words, `label:bug`, `assignee:@me`). A PR that closes an issue on the board folds into that issue's row; one that closes no issue is a row of its own, and shows the PR's own ticket. The dashboard refreshes every five minutes while open.
 - The dashboard's tabs: **Board** (when `boardOwner` and `boardNumber` are set), then the `sections` searches, by default **My PRs**, **Needs my review**, **Involved** and **Assigned**. A search reaches any repo the signed-in account can read, narrowed by `repos` when that's set.
 - At 120 columns and wider the dashboard draws the list and the selected row's ticket side by side; narrower, the ticket replaces the list, with ← Board.
-- Keys, while the pane holds the keyboard: `j` and `k` move the selection (side by side, the ticket follows it), Enter opens it, `o` opens it in the browser, `c` copies its PR's branch, `y` copies its URL, `r` refreshes, `s` goes to the search box, and `1` to `9` switch tabs. The ticket pane has `o`, `c` and `y` too. None of them writes to GitHub.
+- Keys, while the pane holds the keyboard: `j` and `k` move the selection, Enter opens its ticket (beside the list when it's wide, in its place otherwise), `o` opens it in the browser, `c` copies its PR's branch, `y` copies its URL, `r` refreshes, `s` goes to the search box, and `1` to `9` switch tabs. The ticket pane has `o`, `c` and `y` too. None of them writes to GitHub.
 - `/factory refresh` reloads. The pane also refreshes every two minutes, and a few seconds after `gh pr`, `gh issue`, `gh stack`, `gh project` and `git push` commands.
 
 ## Settings

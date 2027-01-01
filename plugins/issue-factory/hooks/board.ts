@@ -236,7 +236,9 @@ const SEARCH_PAGES = 2
  * repo the token can read. The repo drop-down offers the `repos` setting, or the repos found.
  */
 export async function fetchSearch(run: Run, cfg: Config, filter: BoardFilter, section: Section, reviewOf: ReviewOf, now: number): Promise<Board> {
-  const q = [section.query, filter.repo && REPO.test(filter.repo) ? `repo:${filter.repo}` : '', filter.text.trim()].filter(Boolean).join(' ')
+  // The repos setting narrows the search on GitHub too, so its matches aren't crowded out by others.
+  const scope = filter.repo && REPO.test(filter.repo) ? `repo:${filter.repo}` : cfg.repos.map(r => `repo:${r}`).join(' ')
+  const q = [section.query, scope, filter.text.trim()].filter(Boolean).join(' ')
   const issues = new Map<string, Json>()
   const prs = new Map<string, Json>()
   let isTruncated = false

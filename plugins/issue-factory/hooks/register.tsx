@@ -22,7 +22,7 @@ const SPLIT_COLUMNS = 120
 const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-2' })
 const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-2' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
-const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-2' })
+const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-3' })
 const NO_FILTER: BoardFilter = { section: '', text: '', repo: '', view: 'recent', milestone: '' }
 const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-2' })
 const selectedAtom = atom({ plugin: 'issue-factory', key: 'boardSelected' } as const, null, { shape: 'board-selected-1' })
@@ -267,7 +267,9 @@ async function refreshBoard($: EngineInterface): Promise<void> {
     try {
       // Fetch until the filter fetched is still the one set, so a change mid-fetch is never lost.
       for (let round = 0; round < 3; round++) {
-        const filter = await currentFilter($)
+        // The tab as shown: a stored filter with none, or a dropped one, means the first tab.
+        const stored = await currentFilter($)
+        const filter = { ...stored, section: sectionOf(stored) }
         fetching = filter
         await $.state.set(boardStatusRef, { isLoading: true })
         const section = sectionOf(filter)
@@ -280,7 +282,8 @@ async function refreshBoard($: EngineInterface): Promise<void> {
               ? await fetchSearch(runner($), cfg, filter, search, lookup, Date.now())
               : undefined
         if (!board) throw new Error('No board or search section is set: see /config.')
-        if (!sameFilter(filter, await currentFilter($))) continue
+        const now = await currentFilter($)
+        if (!sameFilter(filter, { ...now, section: sectionOf(now) })) continue
         await update($, boardAtom, () => board)
         await $.state.set(boardStatusRef, { isLoading: false })
 
@@ -290,7 +293,8 @@ async function refreshBoard($: EngineInterface): Promise<void> {
       $.clock.after(0, () => refreshBoard($))
     } catch (err) {
       // A fetch for a filter since changed failed: fetch the current one rather than blame it.
-      if (fetching && !sameFilter(fetching, await currentFilter($))) {
+      const now = await currentFilter($)
+      if (fetching && !sameFilter(fetching, { ...now, section: sectionOf(now) })) {
         await $.state.set(boardStatusRef, { isLoading: false })
         $.clock.after(0, () => refreshBoard($))
       } else {
@@ -305,6 +309,8 @@ async function refreshBoard($: EngineInterface): Promise<void> {
 }
 
 async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
+  // Another tab or filter lists other rows: the selection starts again at the first.
+  await select($, null)
   const next = { ...(await currentFilter($)), ...patch }
   latestFilter = next
   await update($, filterAtom, () => next)
@@ -334,7 +340,7 @@ async function select($: EngineInterface, key: string | null) {
 }
 
 /** Moves the selection by `by` rows and the focus ring with it, so Enter opens it. */
-async function moveSelection($: EngineInterface, by: number, isSplit: boolean) {
+async function moveSelection($: EngineInterface, by: number) {
   const rows = (await read($, boardAtom))?.rows ?? []
   if (!rows.length) return
   const current = latestSelected !== undefined ? latestSelected : await read($, selectedAtom)
@@ -343,8 +349,6 @@ async function moveSelection($: EngineInterface, by: number, isSplit: boolean) {
   const next = rows[Math.min(rows.length - 1, Math.max(0, (at < 0 ? 0 : at) + by))]!
   await select($, rowKey(next))
   await $.ui.focus({ requestId: BOARD, key: rowKey(next) }).catch(() => undefined)
-  // Side by side, the ticket follows the selection, as a preview does.
-  if (isSplit) await openTicket($, next)
 }
 
 async function selectedRow($: EngineInterface): Promise<BoardRow | undefined> {
@@ -365,8 +369,9 @@ async function copyText($: EngineInterface, text: string, what: string) {
   $.ui.toast(copied.isCopied ? `Copied ${what}: ${text}` : `Couldn't copy ${what}`)
 }
 
-const urlOf = (r: { repo: string; number: number; isPr?: boolean }) =>
-  `https://github.com/${r.repo}/${r.isPr ? 'pull' : 'issues'}/${r.number}`
+/** A row's address as GitHub gave it, so it names the right host. */
+const urlOf = (r: { repo: string; number: number; isPr?: boolean; url?: string }) =>
+  r.url || `https://github.com/${r.repo}/${r.isPr ? 'pull' : 'issues'}/${r.number}`
 
 async function openBoard($: EngineInterface) {
   // /factory board always lands on the list.
@@ -772,7 +777,8 @@ export const register: Register = (on, options) => {
 
       return (
         <Box flexDirection="column">
-          {isShown ? await ticketView($, e, { keys: false, columns: isSplit ? cols - listCols - 2 : cols }) : <Text dimColor>Loading {key}…</Text>}
+          {/* Side by side the list holds o/c/y; a ticket that replaces it carries them itself. */}
+          {isShown ? await ticketView($, e, { keys: !isSplit, columns: isSplit ? cols - listCols - 2 : cols }) : <Text dimColor>Loading {key}…</Text>}
           {/* The error and Retry are the pressed row's only once the ticket follows it. */}
           {!isShown && isFollowed && ticketStatus?.error ? <Text color="error">Couldn't load: {ticketStatus.error}</Text> : null}
           {!isShown && isFollowed && !ticketStatus?.isLoading ? <Button key="retry" label="Retry" onPress={() => refresh($)} /> : null}
@@ -939,8 +945,8 @@ export const register: Register = (on, options) => {
         {board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
 
         <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="key-down" plain hotkey="j" label="down" onPress={() => moveSelection($, 1, isSplit)} />
-          <Button key="key-up" plain hotkey="k" label="up" onPress={() => moveSelection($, -1, isSplit)} />
+          <Button key="key-down" plain hotkey="j" label="down" onPress={() => moveSelection($, 1)} />
+          <Button key="key-up" plain hotkey="k" label="up" onPress={() => moveSelection($, -1)} />
           <Button key="key-open" plain hotkey="o" label="open in browser" onPress={() => onRow(r => openInBrowser($, r.repo, r.number))} />
           <Button key="key-branch" plain hotkey="c" label="copy branch" onPress={() => onRow(r => (r.branch ? copyText($, r.branch, 'the branch') : Promise.resolve($.ui.toast(`${r.repo}#${r.number} has no PR branch`))))} />
           <Button key="key-url" plain hotkey="y" label="copy URL" onPress={() => onRow(r => copyText($, urlOf(r), 'the URL'))} />
