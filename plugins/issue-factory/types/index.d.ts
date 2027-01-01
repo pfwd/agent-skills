@@ -7,6 +7,8 @@ export type Target = {
   branch?: string
   /** Set by `/factory <ref>`: activity in the session no longer moves it. */
   isPinned: boolean
+  /** The number is a PR that closes no issue: the pane follows the PR itself. */
+  isPr?: boolean
 }
 
 export type Ref = {
@@ -72,10 +74,70 @@ export type Snapshot = {
   reviewedSha?: string
   /** False when that review raised findings not yet triaged (`/factory reviewed` clears it). */
   reviewClean?: boolean
+  /** A PR followed on its own (it closes no issue): `number`, `title` and `body` are the PR's. */
+  isPr?: boolean
+  milestone?: string
   fetchedAt: number
 }
 
 export type FetchStatus = { isLoading: boolean; error?: string }
+
+/** Which slice of the board the dashboard shows. */
+export type BoardView = 'recent' | 'milestone' | 'all'
+
+export type BoardFilter = {
+  text: string
+  /** owner/name, or empty for every repo. */
+  repo: string
+  view: BoardView
+  /** A milestone title, or empty for the current one. */
+  milestone: string
+}
+
+/** One row of the dashboard: an issue (with the PR that closes it) or a PR that closes no issue. */
+export type BoardRow = {
+  repo: string
+  number: number
+  isPr: boolean
+  title: string
+  url: string
+  /** OPEN, CLOSED or MERGED */
+  state: string
+  status?: string
+  milestone?: string
+  /** The current stage's label, or `Done` when every stage is. */
+  stage: string
+  stageState: 'done' | 'current' | 'warn' | 'todo' | 'skip'
+  verdict: 'ready' | 'blocked' | 'pending' | 'none' | 'merged'
+  /** The PR's number, for an issue row with a PR. */
+  pr?: number
+  /** For a PR row whose issue isn't listed: the issue it closes, which pressing the row opens. */
+  opens?: { repo: string; number: number }
+}
+
+export type Milestone = {
+  repo: string
+  title: string
+  dueOn?: string
+  open: number
+  closed: number
+}
+
+export type Board = {
+  title: string
+  rows: BoardRow[]
+  /** The repos the repo drop-down offers. */
+  repos: string[]
+  /** Open milestones of those repos, soonest due first. */
+  milestones: Milestone[]
+  /** The milestone shown, in milestone view. */
+  milestone?: string
+  /** The filter these rows are for. */
+  filter: BoardFilter
+  /** More items matched than were fetched. */
+  isTruncated: boolean
+  fetchedAt: number
+}
 
 declare module 'claude-code' {
   interface PluginState {
@@ -83,6 +145,11 @@ declare module 'claude-code' {
       target: Shaped<Target | null>
       snapshot: Shaped<Snapshot | null>
       status: FetchStatus
+      board: Shaped<Board | null>
+      boardFilter: Shaped<BoardFilter>
+      boardStatus: FetchStatus
+      /** The row the dashboard shows the ticket of, `owner/name#n`; null for the list. */
+      boardDetail: Shaped<string | null>
     }
   }
 }

@@ -5,7 +5,7 @@ import type { Config } from './model'
 
 export type Run = (argv: string[], cwd?: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 
-const PR_FIELDS = `
+export const PR_FIELDS = `
 fragment P on PullRequest {
   number title url state isDraft body baseRefName headRefName headRefOid
   mergeable mergeStateStatus reviewDecision
@@ -18,10 +18,29 @@ fragment P on PullRequest {
     comments(first: 1) { nodes { body author { login } } } } }
 }`
 
-const REF = 'number title state repository { nameWithOwner }'
+export const REF = 'number title state repository { nameWithOwner }'
 
-const single = (alias: string, field: string) =>
+export const single = (alias: string, field: string) =>
   `${alias}: fieldValueByName(name: ${JSON.stringify(field)}) { ... on ProjectV2ItemFieldSingleSelectValue { name } }`
+
+const boardFields = (cfg: Config) => `projectItems(first: 5) { nodes { project { title }
+        ${single('status', cfg.statusField)}
+        ${cfg.extraField ? single('extra', cfg.extraField) : ''} } }`
+
+// A PR followed on its own: the PR stands where the issue would.
+const prQuery = (cfg: Config, withBoard: boolean) => `
+query($o: String!, $r: String!, $n: Int!) {
+  repository(owner: $o, name: $r) {
+    pullRequest(number: $n) {
+      ...P
+      labels(first: 15) { nodes { name } }
+      assignees(first: 5) { nodes { login } }
+      milestone { title }
+      ${withBoard ? boardFields(cfg) : ''}
+    }
+  }
+}
+${PR_FIELDS}`
 
 // The board needs the token's project scope: without it the query is sent again without the board.
 const issueQuery = (cfg: Config, withBoard: boolean) => `
@@ -29,15 +48,14 @@ query($o: String!, $r: String!, $n: Int!, $b: String!, $hasB: Boolean!) {
   repository(owner: $o, name: $r) {
     issue(number: $n) {
       title url state body
+      milestone { title }
       labels(first: 15) { nodes { name } }
       assignees(first: 5) { nodes { login } }
       parent { ${REF} }
       subIssues(first: 40) { nodes { ${REF} } }
       blockedBy(first: 20) { nodes { ${REF} } }
       blocking(first: 20) { nodes { ${REF} } }
-      ${withBoard ? `projectItems(first: 5) { nodes { project { title }
-        ${single('status', cfg.statusField)}
-        ${cfg.extraField ? single('extra', cfg.extraField) : ''} } }` : ''}
+      ${withBoard ? boardFields(cfg) : ''}
       closedByPullRequestsReferences(first: 5, includeClosedPrs: true) { nodes { ...P } }
     }
     byBranch: pullRequests(headRefName: $b, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) @include(if: $hasB) { nodes { ...P } }
@@ -53,9 +71,10 @@ query($o: String!, $r: String!, $n: Int!) {
 
 type Json = any
 
-async function graphql(run: Run, query: string, vars: Record<string, string | number | boolean>): Promise<Json> {
+export async function graphql(run: Run, query: string, vars: Record<string, string | number | boolean | null>): Promise<Json> {
   const argv = ['gh', 'api', 'graphql', '-f', `query=${query}`]
-  for (const [k, v] of Object.entries(vars)) argv.push(typeof v === 'string' ? '-f' : '-F', `${k}=${v}`)
+  // Strings go as strings (-f); numbers, booleans and null are typed by gh (-F).
+  for (const [k, v] of Object.entries(vars)) argv.push(typeof v === 'string' ? '-f' : '-F', `${k}=${v === null ? 'null' : v}`)
   const out = await run(argv)
   let parsed: Json
   try {
@@ -68,7 +87,7 @@ async function graphql(run: Run, query: string, vars: Record<string, string | nu
   return parsed
 }
 
-const toRef = (n: Json, isPr = false): Ref => ({
+export const toRef = (n: Json, isPr = false): Ref => ({
   repo: n.repository?.nameWithOwner ?? '',
   number: n.number,
   title: n.title ?? '',
@@ -76,7 +95,7 @@ const toRef = (n: Json, isPr = false): Ref => ({
   isPr,
 })
 
-function toPr(p: Json, repo: string, issue: number): PullRequest {
+export function toPr(p: Json, repo: string, issue: number): PullRequest {
   const rollup = p.commits?.nodes?.[0]?.commit?.statusCheckRollup
   const contexts: Json[] = rollup?.contexts?.nodes ?? []
   const failing: string[] = []
@@ -121,7 +140,7 @@ function toPr(p: Json, repo: string, issue: number): PullRequest {
   }
 }
 
-/** A PR number to the issue it closes (and its branch). */
+/** A PR number to the issue it closes (and its branch); undefined when it closes none. */
 export async function issueForPr(run: Run, repo: string, pr: number): Promise<{ repo: string; number: number; branch?: string } | undefined> {
   const [o = '', r = ''] = repo.split('/')
   const res = await graphql(run, PR_TO_ISSUE, { o, r, n: pr })
@@ -155,43 +174,65 @@ async function worktreeHolding(run: Run, cwd: string, glob: string, branch: stri
 
 export async function fetchSnapshot(run: Run, target: Target, cwd: string, cfg: Config, reviewedSha?: string): Promise<Snapshot> {
   const [o = '', r = ''] = target.repo.split('/')
-  const vars = { o, r, n: target.number, b: target.branch ?? '', hasB: !!target.branch }
-  let res = await graphql(run, issueQuery(cfg, true), vars).catch(() => undefined)
-  if (!res?.data?.repository?.issue || res.errors?.length) {
-    const bare = await graphql(run, issueQuery(cfg, false), vars)
+  const isPr = !!target.isPr
+  const vars: Record<string, string | number | boolean> = isPr
+    ? { o, r, n: target.number }
+    : { o, r, n: target.number, b: target.branch ?? '', hasB: !!target.branch }
+  const query = isPr ? prQuery : issueQuery
+  const nodeOf = (res: Json) => (isPr ? res?.data?.repository?.pullRequest : res?.data?.repository?.issue)
+  let res = await graphql(run, query(cfg, true), vars).catch(() => undefined)
+  if (!nodeOf(res) || res.errors?.length) {
+    const bare = await graphql(run, query(cfg, false), vars)
     // Keep the board's partial answer only when the bare query adds nothing.
-    if (bare.data?.repository?.issue || !res) res = bare
+    if (nodeOf(bare) || !res) res = bare
   }
-  const issue = res.data?.repository?.issue
+  const issue = nodeOf(res)
   if (!issue) throw new Error(res.errors?.[0]?.message ?? `${target.repo}#${target.number} not found`)
 
-  const linked: Json[] = issue.closedByPullRequestsReferences?.nodes ?? []
-  const byBranch: Json[] = res.data.repository.byBranch?.nodes ?? []
-  const rank = (p: Json) => (p.state === 'OPEN' ? 0 : p.state === 'MERGED' ? 1 : 2)
-  const prJson = [...byBranch, ...linked.sort((a, b) => rank(a) - rank(b) || b.number - a.number)][0]
-  const pr = prJson ? toPr(prJson, target.repo, target.number) : undefined
+  let pr: PullRequest | undefined
+  if (isPr) {
+    pr = toPr(issue, target.repo, target.number)
+  } else {
+    const linked: Json[] = issue.closedByPullRequestsReferences?.nodes ?? []
+    const byBranch: Json[] = res.data.repository.byBranch?.nodes ?? []
+    const rank = (p: Json) => (p.state === 'OPEN' ? 0 : p.state === 'MERGED' ? 1 : 2)
+    const prJson = [...byBranch, ...linked.sort((a, b) => rank(a) - rank(b) || b.number - a.number)][0]
+    pr = prJson ? toPr(prJson, target.repo, target.number) : undefined
+  }
 
   // Second round: the stack around the PR, and the state of refs the Dependencies section names.
   const deps = dependencyRefs(issue.body ?? '', target.repo)
   const parts: string[] = []
+  // Every name and number goes as a variable, never into the query text.
+  const vals: Record<string, string | number> = {}
+  const decls: string[] = []
+  const v = (name: string, type: 'String!' | 'Int!', value: string | number) => {
+    vals[name] = value
+    decls.push(`$${name}: ${type}`)
+
+    return `$${name}`
+  }
   deps.forEach((d, i) => {
     const [dOwner = '', dName = ''] = d.repo.split('/')
     parts.push(
-      `d${i}: repository(owner: ${JSON.stringify(dOwner)}, name: ${JSON.stringify(dName)}) { issueOrPullRequest(number: ${d.number}) { __typename ... on Issue { number title state } ... on PullRequest { number title state } } }`,
+      `d${i}: repository(owner: ${v(`do${i}`, 'String!', dOwner)}, name: ${v(`dn${i}`, 'String!', dName)}) { issueOrPullRequest(number: ${v(`dx${i}`, 'Int!', d.number)}) { __typename ... on Issue { number title state } ... on PullRequest { number title state } } }`,
     )
   })
   if (pr) {
     const stackBits = [
-      `above: pullRequests(baseRefName: ${JSON.stringify(pr.head)}, states: OPEN, first: 10) { nodes { number title state } }`,
+      `above: pullRequests(baseRefName: ${v('head', 'String!', pr.head)}, states: OPEN, first: 10) { nodes { number title state } }`,
     ]
     if (!cfg.trunks.includes(pr.base)) {
-      stackBits.push(`below: pullRequests(headRefName: ${JSON.stringify(pr.base)}, first: 1) { nodes { number title state } }`)
+      // The newest PR from that branch: a reused branch name can have older, merged ones.
+      stackBits.push(
+        `below: pullRequests(headRefName: ${v('base', 'String!', pr.base)}, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number title state } }`,
+      )
     }
-    parts.push(`stack: repository(owner: ${JSON.stringify(o)}, name: ${JSON.stringify(r)}) { ${stackBits.join(' ')} }`)
+    parts.push(`stack: repository(owner: ${v('so', 'String!', o)}, name: ${v('sr', 'String!', r)}) { ${stackBits.join(' ')} }`)
   }
   const mentioned: Ref[] = deps.map(d => ({ ...d, title: '', state: 'UNKNOWN', isPr: false }))
   if (parts.length) {
-    const more = await graphql(run, `query { ${parts.join('\n')} }`, {}).catch(() => undefined)
+    const more = await graphql(run, `query(${decls.join(', ')}) { ${parts.join('\n')} }`, vals).catch(() => undefined)
     const data = more?.data ?? {}
     deps.forEach((d, i) => {
       const node = data[`d${i}`]?.issueOrPullRequest
@@ -227,6 +268,8 @@ export async function fetchSnapshot(run: Run, target: Target, cwd: string, cfg: 
     pr,
     worktree: branch ? await worktreeHolding(run, cwd, cfg.worktreeGlob, branch) : undefined,
     reviewedSha,
+    isPr: isPr || undefined,
+    milestone: issue.milestone?.title,
     fetchedAt: Date.now(),
   }
 }

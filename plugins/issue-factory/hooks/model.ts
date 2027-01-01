@@ -1,5 +1,5 @@
 // Pure logic: no `$`, so the tests exercise it directly.
-import type { Snapshot, Target } from '../types'
+import type { BoardFilter, BoardRow, Milestone, Snapshot, Target } from '../types'
 
 export type StageState = 'done' | 'current' | 'warn' | 'todo' | 'skip'
 export type Stage = { label: string; state: StageState; note?: string }
@@ -15,6 +15,11 @@ export type Config = {
   worktreeGlob: string
   /** Title markers saying the issue isn't ready to plan yet, e.g. `[Needs decision]`. */
   holdMarkers: string[]
+  /** The GitHub Projects board the dashboard lists: its owner (organisation or user) and number. */
+  boardOwner: string
+  boardNumber?: number
+  /** The repos the dashboard offers and lists, `owner/name`; empty, every repo on the board. */
+  repos: string[]
 }
 
 export const DEFAULTS: Config = {
@@ -25,11 +30,28 @@ export const DEFAULTS: Config = {
   extraField: '',
   worktreeGlob: '',
   holdMarkers: [],
+  boardOwner: '',
+  repos: [],
+}
+
+const list = (s: string) =>
+  s
+    .split(',')
+    .map(m => m.trim())
+    .filter(Boolean)
+
+/** `owner/name`, as GitHub spells a repository. */
+export const REPO = /^[\w.-]+\/[\w.-]+$/
+
+function boardNumber(v: unknown): number | undefined {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v.trim()) : NaN
+
+  return Number.isInteger(n) && n > 0 ? n : undefined
 }
 
 /** Settings from the options the engine hands `register`, defaults where unset. */
 export function configFrom(options: Readonly<Record<string, unknown>> | undefined): Config {
-  const str = (k: keyof Config, d: string) => {
+  const str = (k: string, d: string) => {
     const v = options?.[k]
 
     return typeof v === 'string' ? v.trim() : d
@@ -46,10 +68,10 @@ export function configFrom(options: Readonly<Record<string, unknown>> | undefine
     doneStatus: str('doneStatus', DEFAULTS.doneStatus) || DEFAULTS.doneStatus,
     extraField: str('extraField', DEFAULTS.extraField),
     worktreeGlob: str('worktreeGlob', DEFAULTS.worktreeGlob),
-    holdMarkers: str('holdMarkers', '')
-      .split(',')
-      .map(m => m.trim())
-      .filter(Boolean),
+    holdMarkers: list(str('holdMarkers', '')),
+    boardOwner: str('boardOwner', ''),
+    boardNumber: boardNumber(options?.boardNumber),
+    repos: list(str('repos', '')).filter(r => REPO.test(r)),
   }
 }
 
@@ -168,7 +190,7 @@ export function openQuestions(snap: Snapshot, cfg: Config = DEFAULTS): string[] 
   const out: string[] = []
   const held = holdMarker(snap.title, cfg.holdMarkers)
   if (held) out.push(`Title says ${held}: settle the open decisions before planning`)
-  if (!hasAcceptanceCriteria(snap.body)) out.push('No acceptance criteria yet: run plan-ticket')
+  if (!snap.isPr && !hasAcceptanceCriteria(snap.body)) out.push('No acceptance criteria yet: run plan-ticket')
   for (const [heading, text] of sections(snap.body)) {
     if (!/question|unresolved|undecided|\btbd\b|to decide/.test(heading)) continue
     for (const line of text.split('\n')) {
@@ -208,6 +230,8 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
   const rows: Row[] = [
     {
       label: 'Ticket ready',
+      // A PR followed on its own has no ticket: its stages start at the branch.
+      skip: snap.isPr,
       done: hasAC && !held,
       note: held ? `title says ${held}` : hasAC ? 'acceptance criteria present' : 'no acceptance criteria',
       warn:
@@ -230,7 +254,7 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
       label: 'Draft PR',
       done: !!pr,
       note: pr ? `#${pr.number} into ${pr.base}` : undefined,
-      warn: pr && !pr.closesIssue ? `body doesn't say Closes #${snap.number}` : undefined,
+      warn: pr && !pr.closesIssue && !snap.isPr ? `body doesn't say Closes #${snap.number}` : undefined,
     },
     {
       label: 'Independent review',
@@ -258,9 +282,9 @@ export function stages(snap: Snapshot, target?: Target | null, cfg: Config = DEF
     { label: 'Merged', done: merged, note: merged ? undefined : pr?.state === 'CLOSED' ? 'PR closed unmerged' : undefined },
     {
       label: 'Follow-up',
-      done: merged && isClosed(snap.state) && boardDone,
+      done: merged && (snap.isPr || isClosed(snap.state)) && boardDone,
       note: merged
-        ? [!isClosed(snap.state) && 'issue still open', !boardDone && `board says ${snap.board?.status ?? 'nothing'}`]
+        ? [!snap.isPr && !isClosed(snap.state) && 'issue still open', !boardDone && `board says ${snap.board?.status ?? 'nothing'}`]
             .filter(Boolean)
             .join(', ') || undefined
         : undefined,
@@ -383,3 +407,90 @@ export function statusLine(snap: Snapshot, target?: Target | null, cfg: Config =
 
   return `#${snap.number} · ${tail}`
 }
+
+/** The row a dashboard draws for one issue or lone PR: its current stage and its verdict. */
+export function boardRow(snap: Snapshot, cfg: Config = DEFAULTS): BoardRow {
+  const st = stages(snap, null, cfg)
+  const current = st.find(x => x.state === 'current')
+  const closedUnmerged = isClosed(snap.state) && snap.pr?.state !== 'MERGED' && !snap.isPr
+  const stage = closedUnmerged && !snap.pr ? 'Closed' : (current?.label ?? 'Done')
+
+  return {
+    repo: snap.repo,
+    number: snap.number,
+    isPr: !!snap.isPr,
+    title: snap.title,
+    url: snap.url,
+    state: snap.state,
+    status: snap.board?.status,
+    milestone: snap.milestone,
+    stage,
+    stageState: current?.state ?? 'done',
+    verdict: mergeChecks(snap, cfg).verdict,
+    pr: snap.isPr ? undefined : snap.pr?.number,
+  }
+}
+
+/** The order stages are counted in, as the ticket pane lists them, then the two ends. */
+export const STAGE_ORDER = [
+  'Ticket ready',
+  'Branch / worktree',
+  'Tests, build, verify',
+  'Draft PR',
+  'Independent review',
+  'Marked ready',
+  'Worktree released',
+  'Merged',
+  'Follow-up',
+  'Done',
+  'Closed',
+] as const
+
+/** How many rows sit at each stage (in stage order, empty ones left out) and at each verdict. */
+export function boardCounts(rows: readonly BoardRow[]): {
+  stages: { label: string; count: number }[]
+  verdicts: { ready: number; blocked: number; pending: number; merged: number; none: number }
+} {
+  const by = new Map<string, number>()
+  for (const r of rows) by.set(r.stage, (by.get(r.stage) ?? 0) + 1)
+  const order: readonly string[] = STAGE_ORDER
+  const labels = [...order.filter(l => by.has(l)), ...[...by.keys()].filter(l => !order.includes(l))]
+  const verdicts = { ready: 0, blocked: 0, pending: 0, merged: 0, none: 0 }
+  for (const r of rows) verdicts[r.verdict]++
+
+  return { stages: labels.map(label => ({ label, count: by.get(label) ?? 0 })), verdicts }
+}
+
+/** The milestone a team is on: the open one due soonest, else the first with no due date. */
+export function currentMilestone(milestones: readonly Milestone[]): string | undefined {
+  const due = milestones.filter(m => m.dueOn).sort((a, b) => (a.dueOn! < b.dueOn! ? -1 : a.dueOn! > b.dueOn! ? 1 : 0))
+
+  return (due[0] ?? milestones[0])?.title
+}
+
+/** The day `days` before `now`, as GitHub's filters write a date. */
+export function daysAgo(now: number, days: number): string {
+  return new Date(now - days * 86_400_000).toISOString().slice(0, 10)
+}
+
+/** Whether GitHub's project filter can quote a milestone title: one with `"` or `\\` it can't. */
+export const filterableMilestone = (title: string) => !/["\\]/.test(title)
+
+/** Quotes a value for GitHub's project filter, so a title with spaces stays one value. */
+const quote = (v: string) => `"${v}"`
+
+/**
+ * The project-filter queries that together fetch what the filter shows. The recent view needs two,
+ * since the filter has no "or": open items, and items closed since the cut-off.
+ */
+export function boardQueries(filter: BoardFilter, now: number, milestone?: string): string[] {
+  const common = [filter.repo && REPO.test(filter.repo) ? `repo:${filter.repo}` : '', filter.text.trim()].filter(Boolean).join(' ')
+  const withCommon = (q: string) => [q, common].filter(Boolean).join(' ')
+  if (filter.view === 'milestone') return milestone ? [withCommon(`milestone:${quote(milestone)}`)] : []
+  if (filter.view === 'all') return [withCommon('')]
+
+  return [withCommon('is:open'), withCommon(`is:closed closed:>=${daysAgo(now, RECENT_DAYS)}`)]
+}
+
+/** How far back the recent view reaches for closed items. */
+export const RECENT_DAYS = 14
