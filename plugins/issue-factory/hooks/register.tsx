@@ -2,10 +2,10 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Board, BoardFilter, BoardRow, JobLog, Ref, Snapshot, Target } from '../types'
-import { fetchBoard, fetchSearch } from './board'
+import { boardRepos, fetchBoard, fetchReleases, fetchSearch } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
-import { BOARD_SECTION, boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
+import { BOARD_SECTION, RELEASES_SECTION, boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
 import type { Config, StageState } from './model'
 
 const PANE = 'issue-factory'
@@ -281,7 +281,9 @@ async function refreshBoard($: EngineInterface): Promise<void> {
         const board =
           section === BOARD_SECTION
             ? await fetchBoard(runner($), cfg, filter, lookup, Date.now())
-            : search
+            : section === RELEASES_SECTION
+              ? await releasesBoard($, filter)
+              : search
               ? await fetchSearch(runner($), cfg, filter, search, lookup, Date.now())
               : undefined
         if (!board) throw new Error('No board or search section is set: see /config.')
@@ -328,9 +330,23 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
   }
 }
 
-/** The dashboard's tabs: the board's, when one is set, then the search sections. */
+/** The Releases tab's board: each repo's unreleased PRs, for the repos setting or the board's. */
+async function releasesBoard($: EngineInterface, filter: BoardFilter): Promise<Board> {
+  const now = Date.now()
+  const repos = cfg.repos.length ? cfg.repos : await boardRepos(runner($), cfg, now)
+  const shown = filter.repo ? repos.filter(r => r === filter.repo) : repos
+  const releases = await fetchReleases(runner($), cfg, shown)
+
+  return { title: RELEASES_SECTION, rows: [], repos, milestones: [], filter, isTruncated: false, releases, fetchedAt: now }
+}
+
+/** The dashboard's tabs: the board's, when one is set, the search sections, then Releases. */
 function sections(): string[] {
-  return [...(cfg.boardOwner && cfg.boardNumber ? [BOARD_SECTION] : []), ...cfg.sections.map(x => x.name)]
+  const hasBoard = !!cfg.boardOwner && !!cfg.boardNumber
+  // The release view needs repos to look at: the setting's, or the board's.
+  const hasRepos = cfg.repos.length > 0 || hasBoard
+
+  return [...(hasBoard ? [BOARD_SECTION] : []), ...cfg.sections.map(x => x.name), ...(hasRepos ? [RELEASES_SECTION] : [])]
 }
 
 /** The tab a filter shows: its own, or the first when that tab no longer exists. */
@@ -843,7 +859,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: BOARD }, async ($, e) => {
-    const { Box, Text, Button, Input, Select } = $.ui.resolve(e)
+    const { Box, Text, Button, Input, Select, Link } = $.ui.resolve(e)
     const filter = (await read($, filterAtom)) ?? NO_FILTER
     const board = await read($, boardAtom)
     const { value: status } = await $.state.get(boardStatusRef)
@@ -906,6 +922,7 @@ export const register: Register = (on, options) => {
     const tabs = sections()
     const section = sectionOf(filter)
     const isBoard = section === BOARD_SECTION
+    const isReleases = section === RELEASES_SECTION
     const isStale = !!board && !!board.filter && !sameFilter(board.filter, { ...filter, section })
     const rows = board?.rows ?? []
     const selected = (await read($, selectedAtom)) ?? (rows[0] ? rowKey(rows[0]) : null)
@@ -969,7 +986,9 @@ export const register: Register = (on, options) => {
         </Text>
 
         <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
-          <Input key="search" label="Search" placeholder="words, label:bug, assignee:@me…" value={filter.text} onSubmit={text => setFilter($, { text })} />
+          {isReleases ? null : (
+            <Input key="search" label="Search" placeholder="words, label:bug, assignee:@me…" value={filter.text} onSubmit={text => setFilter($, { text })} />
+          )}
           <Select
             key="repo"
             label="Repo"
@@ -1022,8 +1041,40 @@ export const register: Register = (on, options) => {
           </Text>
         ) : null}
 
-        {heading('SNAPSHOT')}
-        {rows.length === 0 ? <Text dimColor>Nothing matches.</Text> : null}
+        {isReleases ? (
+          <Box flexDirection="column">
+            {(board?.releases ?? []).length === 0 && !status?.isLoading ? <Text dimColor>No repos to look at.</Text> : null}
+            {(board?.releases ?? []).map(rel => (
+              <Box flexDirection="column" marginTop={1}>
+                <Text weight="bold">
+                  {rel.repo}
+                  <Text dimColor>
+                    {' '}
+                    → {rel.branch}
+                    {rel.since ? ` · since ${rel.since.tag} (${rel.since.date.slice(0, 10)}${rel.since.isRelease ? '' : ', a tag'})` : ' · no release or tag yet'}
+                    {rel.error ? '' : ` · ${rel.count}${rel.isTruncated ? '+' : ''} ${rel.count === 1 ? 'PR' : 'PRs'}`}
+                  </Text>
+                  {rel.next ? <Text color="success"> · next {rel.next}</Text> : null}
+                </Text>
+                {rel.error ? <Text color="error">Couldn't read it: {rel.error}</Text> : null}
+                {!rel.error && rel.count === 0 ? <Text dimColor>Nothing merged since.</Text> : null}
+                {rel.groups.map(g => (
+                  <Box flexDirection="column">
+                    <Text dimColor>
+                      {g.name} ({g.prs.length})
+                    </Text>
+                    {g.prs.map(p => (
+                      <Link key={`rel:${rel.repo}#${p.number}`} href={p.url} label={`  #${p.number} ${clip(p.title, Math.max(12, listCols - 10))}`} />
+                    ))}
+                  </Box>
+                ))}
+              </Box>
+            ))}
+          </Box>
+        ) : null}
+
+        {isReleases ? null : heading('SNAPSHOT')}
+        {!isReleases && rows.length === 0 ? <Text dimColor>Nothing matches.</Text> : null}
         {counts.stages.length ? <Text>{counts.stages.map(c => `${c.label} ${c.count}`).join(' · ')}</Text> : null}
         {v.ready + v.blocked + v.pending + v.merged ? (
           <Text>
@@ -1033,7 +1084,7 @@ export const register: Register = (on, options) => {
           </Text>
         ) : null}
 
-        {heading(`ITEMS${rows.length ? ` (${rows.length})` : ''}`)}
+        {isReleases ? null : heading(`ITEMS${rows.length ? ` (${rows.length})` : ''}`)}
         {rows.slice(0, 150).map(r => {
           const name = `${short(r.repo)}#${r.number}${r.isPr ? ' PR' : ''}`
           const tail = `${r.stage}${r.milestone && filter.view !== 'milestone' ? ` · ${r.milestone}` : ''}`

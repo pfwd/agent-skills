@@ -144,6 +144,24 @@ export type Milestone = {
   closed: number
 }
 
+/** A merged PR the release view lists. */
+export type ReleasePr = { number: number; title: string; url: string; labels: string[] }
+
+/** One repo's unreleased work: the PRs merged into its release branch since its latest release or tag. */
+export type RepoRelease = {
+  repo: string
+  branch: string
+  /** The latest release, or the latest tag when there are no releases; absent with neither. */
+  since?: { tag: string; date: string; isRelease: boolean }
+  groups: { name: string; prs: ReleasePr[] }[]
+  count: number
+  /** More PRs were merged than were fetched. */
+  isTruncated: boolean
+  /** The suggested next version, from the latest tag's semantic version. */
+  next?: string
+  error?: string
+}
+
 export type Board = {
   title: string
   rows: BoardRow[]
@@ -157,6 +175,8 @@ export type Board = {
   filter: BoardFilter
   /** More items matched than were fetched. */
   isTruncated: boolean
+  /** The release view's repos, on the Releases tab. */
+  releases?: RepoRelease[]
   fetchedAt: number
 }
 

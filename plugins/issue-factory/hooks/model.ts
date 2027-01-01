@@ -22,6 +22,63 @@ export type Config = {
   repos: string[]
   /** The dashboard's saved GitHub searches, each a tab beside the board's. */
   sections: Section[]
+  /** The branch the release view compares; empty, each repo's default branch. */
+  releaseBranch: string
+  /** How the release view groups PRs by label, in order. */
+  releaseGroups: { name: string; labels: string[] }[]
+  /** Labels that make the next version a major or a minor bump. */
+  majorLabels: string[]
+  minorLabels: string[]
+}
+
+/** The tab that lists each repo's unreleased PRs. */
+export const RELEASES_SECTION = 'Releases'
+
+export const DEFAULT_RELEASE_GROUPS = [
+  { name: 'Features', labels: ['feature', 'enhancement'] },
+  { name: 'Fixes', labels: ['bug', 'fix'] },
+  { name: 'Maintenance', labels: ['chore', 'dependencies', 'docs', 'documentation', 'refactor'] },
+]
+
+/** `Name=label,label; Name=label`: empty, the defaults; a pair with no name or labels is dropped. */
+export function parseGroups(setting: string): { name: string; labels: string[] }[] {
+  if (!setting.trim()) return DEFAULT_RELEASE_GROUPS
+  const out: { name: string; labels: string[] }[] = []
+  for (const pair of setting.split(';')) {
+    const at = pair.indexOf('=')
+    const name = at < 0 ? '' : pair.slice(0, at).trim()
+    const labels = at < 0 ? [] : list(pair.slice(at + 1)).map(l => l.toLowerCase())
+    if (name && labels.length && !out.some(g => g.name === name)) out.push({ name, labels })
+  }
+
+  return out
+}
+
+/** PRs by group, in the groups' order (a PR in the first group it matches), then Other. */
+export function groupPrs<T extends { labels: string[] }>(prs: readonly T[], groups: readonly { name: string; labels: string[] }[]) {
+  const out = groups.map(g => ({ name: g.name, prs: [] as T[] }))
+  const other: T[] = []
+  for (const pr of prs) {
+    const labels = pr.labels.map(l => l.toLowerCase())
+    const at = groups.findIndex(g => g.labels.some(l => labels.includes(l)))
+    if (at < 0) other.push(pr)
+    else out[at]!.prs.push(pr)
+  }
+
+  return [...out, { name: 'Other', prs: other }].filter(g => g.prs.length)
+}
+
+/**
+ * The next version after `tag` (`v1.2.3` or `1.2.3`): a major bump for a major label, minor for a
+ * minor label, otherwise a patch. Undefined for a tag that isn't a semantic version, or no PRs.
+ */
+export function nextVersion(tag: string | undefined, prs: readonly { labels: string[] }[], major: readonly string[], minor: readonly string[]): string | undefined {
+  const m = tag?.match(/^(v?)(\d+)\.(\d+)\.(\d+)$/)
+  if (!m || !prs.length) return undefined
+  const has = (set: readonly string[]) => prs.some(p => p.labels.some(l => set.includes(l.toLowerCase())))
+  const [x, y, z] = [Number(m[2]), Number(m[3]), Number(m[4])]
+
+  return `${m[1]}${has(major) ? `${x + 1}.0.0` : has(minor) ? `${x}.${y + 1}.0` : `${x}.${y}.${z + 1}`}`
 }
 
 /** A dashboard tab: a name and a GitHub search (issues and PRs, any repo). */
@@ -66,6 +123,10 @@ export const DEFAULTS: Config = {
   boardOwner: '',
   repos: [],
   sections: DEFAULT_SECTIONS,
+  releaseBranch: '',
+  releaseGroups: DEFAULT_RELEASE_GROUPS,
+  majorLabels: ['breaking', 'breaking-change'],
+  minorLabels: ['feature', 'enhancement'],
 }
 
 const list = (s: string) =>
@@ -107,6 +168,10 @@ export function configFrom(options: Readonly<Record<string, unknown>> | undefine
     boardNumber: boardNumber(options?.boardNumber),
     repos: list(str('repos', '')).filter(r => REPO.test(r)),
     sections: parseSections(str('sections', '')),
+    releaseBranch: str('releaseBranch', ''),
+    releaseGroups: parseGroups(str('releaseGroups', '')),
+    majorLabels: list(str('majorLabels', 'breaking,breaking-change')).map(l => l.toLowerCase()),
+    minorLabels: list(str('minorLabels', 'feature,enhancement')).map(l => l.toLowerCase()),
   }
 }
 

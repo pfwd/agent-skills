@@ -1,8 +1,8 @@
 // Reads a GitHub Projects board for the dashboard: its items, their PRs and the repos' milestones.
-import type { Board, BoardFilter, BoardRow, Milestone, Snapshot } from '../types'
+import type { Board, BoardFilter, BoardRow, Milestone, ReleasePr, RepoRelease, Snapshot } from '../types'
 import { graphql, PR_FIELDS, REF, single, toPr, toRef } from './github'
 import type { Run } from './github'
-import { boardQueries, boardRow, currentMilestone, filterableMilestone, REPO, STAGE_ORDER } from './model'
+import { boardQueries, boardRow, currentMilestone, filterableMilestone, groupPrs, nextVersion, REPO, STAGE_ORDER } from './model'
 import type { Config, Section } from './model'
 
 type Json = any
@@ -75,7 +75,7 @@ let discovered: { key: string; repos: string[]; at: number } | undefined
 const DISCOVERY_MS = 30 * 60_000
 
 /** Every repo with an item on the board, when no `repos` setting names them. */
-async function boardRepos(run: Run, cfg: Config, now: number): Promise<string[]> {
+export async function boardRepos(run: Run, cfg: Config, now: number): Promise<string[]> {
   const key = `${cfg.boardOwner}/${cfg.boardNumber}`
   if (discovered && discovered.key === key && now - discovered.at < DISCOVERY_MS) return discovered.repos
   const found = new Set<string>()
@@ -330,4 +330,81 @@ export function sortRows(rows: readonly BoardRow[]): BoardRow[] {
       a.repo.localeCompare(b.repo) ||
       b.number - a.number,
   )
+}
+
+/** PRs fetched per repo for the release view. */
+const RELEASE_PRS = 50
+
+/**
+ * Each repo's unreleased work: the PRs merged into its release branch (the `releaseBranch`
+ * setting, or its default branch) since its latest release, or latest tag when it has none,
+ * grouped by label, with the next version suggested. Names go as variables.
+ */
+export async function fetchReleases(run: Run, cfg: Config, repos: readonly string[]): Promise<RepoRelease[]> {
+  const named = repos.filter(r => REPO.test(r)).slice(0, 20)
+  if (!named.length) return []
+  const split = (repo: string) => {
+    const [o = '', r = ''] = repo.split('/')
+
+    return { o, r }
+  }
+  const info = await aliased(
+    run,
+    named.length,
+    i => split(named[i]!),
+    i =>
+      `r${i}: repository(owner: $o${i}, name: $r${i}) { defaultBranchRef { name }
+        releases(first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { tagName createdAt } }
+        refs(refPrefix: "refs/tags/", first: 1, orderBy: { field: TAG_COMMIT_DATE, direction: DESC }) { nodes { name
+          target { __typename ... on Commit { committedDate } ... on Tag { target { ... on Commit { committedDate } } } } } } }`,
+  )
+  const bases = named.map((repo, i) => {
+    const node = info?.data?.[`r${i}`]
+    if (!node) return { repo, branch: cfg.releaseBranch, error: info?.errors?.[0]?.message ?? 'not found' }
+    const release = node.releases?.nodes?.[0]
+    const tag = node.refs?.nodes?.[0]
+    const tagDate = tag?.target?.committedDate ?? tag?.target?.target?.committedDate
+    const since = release
+      ? { tag: release.tagName as string, date: release.createdAt as string, isRelease: true }
+      : tag && tagDate
+        ? { tag: tag.name as string, date: tagDate as string, isRelease: false }
+        : undefined
+
+    return { repo, branch: cfg.releaseBranch || node.defaultBranchRef?.name || 'main', since }
+  })
+
+  const asked = bases.filter(b => !('error' in b))
+  const found = await aliased(
+    run,
+    asked.length,
+    i => {
+      const b = asked[i]!
+      // The filter reads whole days: PRs merged earlier on the release's day are dropped below.
+      const merged = b.since ? ` merged:>=${b.since.date.slice(0, 10)}` : ''
+
+      return { q: `repo:${b.repo} is:pr is:merged base:${b.branch}${merged}` }
+    },
+    i => `s${i}: search(type: ISSUE, query: $q${i}, first: ${RELEASE_PRS}) { issueCount nodes { ... on PullRequest { number title url mergedAt labels(first: 10) { nodes { name } } } } }`,
+  )
+
+  return bases.map(b => {
+    if ('error' in b) return { repo: b.repo, branch: b.branch, groups: [], count: 0, isTruncated: false, error: b.error }
+    const i = asked.indexOf(b)
+    const search = found?.data?.[`s${i}`]
+    if (!search) return { repo: b.repo, branch: b.branch, since: b.since, groups: [], count: 0, isTruncated: false, error: found?.errors?.[0]?.message ?? 'the search failed' }
+    const after = b.since ? Date.parse(b.since.date) : -Infinity
+    const prs: ReleasePr[] = (search.nodes ?? [])
+      .filter((n: Json) => n?.number && Date.parse(n.mergedAt) > after)
+      .map((n: Json) => ({ number: n.number, title: n.title, url: n.url, labels: (n.labels?.nodes ?? []).map((l: Json) => l.name) }))
+
+    return {
+      repo: b.repo,
+      branch: b.branch,
+      since: b.since,
+      groups: groupPrs(prs, cfg.releaseGroups),
+      count: prs.length,
+      isTruncated: (search.issueCount ?? 0) > RELEASE_PRS,
+      next: nextVersion(b.since?.tag, prs, cfg.majorLabels, cfg.minorLabels),
+    }
+  })
 }
