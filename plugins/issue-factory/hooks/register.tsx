@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
-import type { BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
+import type { Board, BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
 import { fetchBoard, fetchSearch } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
@@ -245,6 +245,8 @@ async function markReviewed($: EngineInterface, sha?: string): Promise<string> {
 // The dashboard. Its filter, like the target, is kept here as last written, since a dispatch
 // reads `$.state` as it stood when the dispatch began.
 let latestFilter: BoardFilter | undefined
+/** The board last written, for moving the focus ring to its first row. */
+let latestBoard: Board | undefined
 let boardInFlight: Promise<void> | undefined
 let isBoardOpen = false
 
@@ -284,6 +286,7 @@ async function refreshBoard($: EngineInterface): Promise<void> {
         if (!board) throw new Error('No board or search section is set: see /config.')
         const now = await currentFilter($)
         if (!sameFilter(filter, { ...now, section: sectionOf(now) })) continue
+        latestBoard = board
         await update($, boardAtom, () => board)
         await $.state.set(boardStatusRef, { isLoading: false })
 
@@ -315,6 +318,9 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
   latestFilter = next
   await update($, filterAtom, () => next)
   await refreshBoard($)
+  // The ring goes with the marker, so Enter opens the row marked.
+  const first = latestBoard?.rows[0]
+  if (first) await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
 }
 
 /** The dashboard's tabs: the board's, when one is set, then the search sections. */

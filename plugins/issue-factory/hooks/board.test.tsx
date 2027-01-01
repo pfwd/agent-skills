@@ -636,37 +636,39 @@ test('split view: at 120 columns and wider the list stays beside the ticket', { 
   await ui.unmount()
 })
 
-test('keys: j twice then Enter opens the third row, and o then opens it in the browser', { options: BOARD_OPTIONS }, async ($, on) => {
-  const commands: string[] = []
-  fakeGitHub(on, [], { commands })
-  mock.store(on)
-  mock.clock(on)
-  await $.session.start(SESSION)
-  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
-  for (const view of [BOARD, WIDE]) {
+for (const [layout, view] of [['narrow', BOARD], ['wide', WIDE]] as const) {
+  test(`keys, ${layout}: j twice leaves the ticket closed, Enter opens the third row, o opens it in the browser`, { options: BOARD_OPTIONS }, async ($, on) => {
+    const commands: string[] = []
+    fakeGitHub(on, [], { commands })
+    mock.store(on)
+    mock.clock(on)
+    await $.session.start(SESSION)
+    await $.command.run({ ...RUN, command: 'factory', args: 'board' })
     const ui = await $.ui.mount({ ...view, surface: 'terminal' })
     const order = (await ui.findAll({ type: 'Button' })).map(b => b.key).filter(k => k?.startsWith('row:'))
+    expect(order.length).toBe(3)
     expect(JSON.stringify(await ui.find({ key: 'key-down' }))).toContain('"hotkey":"j"')
     await ui.press({ key: 'key-down' })
     await ui.press({ key: 'key-down' })
     const third = (await ui.findAll({ type: 'Button' })).find(b => b.key === order[2])
     expect(third?.text.startsWith('▸')).toBe(true)
+    // Moving only selects: no ticket opens, and nothing is followed.
+    expect(await ui.find({ type: 'Text', text: /^#\d+ / })).toBeUndefined()
+    const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+    expect((await texts(ticket)).join('\n')).toContain('No issue yet')
+    await ticket.unmount()
     // Enter presses the row holding the focus ring, which j moved to the marked row. (A mounted
     // drawing doesn't report the ring, so the test presses the marked row itself.)
     await ui.press({ key: order[2]! })
     // The fake answers every ticket with #42's data, so the number says which row opened.
-    expect((await texts(ui)).join('\n')).toContain('#43 ')
+    expect((await ui.find({ type: 'Text', text: /^#43 / }))).toBeTruthy()
     // Narrow, the ticket replaces the list and carries o itself; wide, the list's o acts on the row.
-    commands.length = 0
     await ui.press({ key: view === BOARD ? 'qa-open' : 'key-open' })
     expect(commands).toEqual(['gh browse 43 -R o/app'])
-    if (view === BOARD) {
-      expect(JSON.stringify(await ui.find({ key: 'qa-open' }))).toContain('"hotkey":"o"')
-      await ui.press({ key: 'board-back' })
-    }
+    if (view === BOARD) expect(JSON.stringify(await ui.find({ key: 'qa-open' }))).toContain('"hotkey":"o"')
     await ui.unmount()
-  }
-})
+  })
+}
 
 test('a first load shows the view it loaded, with no stale banner', { options: BOARD_OPTIONS }, async ($, on) => {
   fakeGitHub(on, [])
@@ -683,7 +685,6 @@ test('switching tabs starts the selection again at the first row', { options: BO
   fakeGitHub(on, [], { searches: [] })
   mock.store(on)
   mock.clock(on)
-  on('ui.focus', () => ({ value: {} }))
   await $.session.start(SESSION)
   await $.command.run({ ...RUN, command: 'factory', args: 'board' })
   const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
