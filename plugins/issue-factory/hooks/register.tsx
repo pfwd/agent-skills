@@ -323,7 +323,9 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
   // marked. Not for a drop-down or the search box, where the person is still working; and not
   // if another change came since, which has moved on.
   const first = latestBoard?.rows[0]
-  if (patch.section !== undefined && latestFilter === next && first) {
+  // Only onto the new tab's rows: a failed fetch leaves the previous tab's board in place.
+  const isLoaded = latestBoard?.filter.section === sectionOf(next)
+  if (patch.section !== undefined && latestFilter === next && isLoaded && first) {
     await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
   }
 }
