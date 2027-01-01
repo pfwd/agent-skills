@@ -66,6 +66,30 @@
       "description": "The dashboard's tabs of saved GitHub searches, as Name=query pairs separated by semicolons, e.g. My PRs=is:pr is:open author:@me; Bugs=is:issue is:open label:bug. Empty, the defaults: My PRs, Needs my review, Involved and Assigned.",
       "default": ""
     },
+    "releaseBranch": {
+      "type": "string",
+      "title": "Release branch",
+      "description": "The branch the Releases tab compares against each repo's latest release or tag. Empty, each repo's default branch.",
+      "default": ""
+    },
+    "releaseGroups": {
+      "type": "string",
+      "title": "Release groups",
+      "description": "How the Releases tab groups PRs by label, as Name=label,label pairs separated by semicolons. Empty: Features=feature,enhancement; Fixes=bug,fix; Maintenance=chore,dependencies,docs,documentation,refactor. Unmatched PRs go under Other.",
+      "default": ""
+    },
+    "majorLabels": {
+      "type": "string",
+      "title": "Major-bump labels",
+      "description": "Comma-separated labels that make the suggested next version a major bump.",
+      "default": "breaking,breaking-change"
+    },
+    "minorLabels": {
+      "type": "string",
+      "title": "Minor-bump labels",
+      "description": "Comma-separated labels that make the suggested next version a minor bump (otherwise it's a patch).",
+      "default": "feature,enhancement"
+    },
     "holdMarkers": {
       "type": "string",
       "title": "Hold markers",
