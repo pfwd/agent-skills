@@ -111,8 +111,10 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
 
       return ok({ search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } })
     }
-    if (argv.startsWith('gh run view')) {
-      fake.commands?.push(argv)
+    if (argv.startsWith('bash -c') && argv.includes('gh run view')) {
+      // The job id and repo are the script's arguments, after its name.
+      fake.commands?.push(`gh run view ${e.argv.slice(-2).join(' ')}`)
+      if (!e.argv[2]?.includes('gh run view --job "$1" --log-failed -R "$2"')) throw new Error('the job and repo must go as arguments')
       if (fake.logFails) return { value: { exitCode: 1, stdout: '', stderr: 'failed to get run log: log not found\n', isStdoutTruncated: false, isStderrTruncated: false } }
       // --log-failed writes job, step and line, tab-separated.
       const lines = Array.from({ length: 40 }, (_, i) => `test\tRun phpunit\tline ${i + 1}`)
@@ -782,7 +784,7 @@ test('CI detail: every check with its state, duration and run, and a failed job\
   expect((await ticket.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('ci-log:'))).toHaveLength(1)
 
   await ticket.press({ key: 'ci-log:777' })
-  expect(commands).toEqual(['gh run view --job 777 --log-failed -R o/app'])
+  expect(commands).toEqual(['gh run view 777 o/app'])
   const shown = (await texts(ticket)).join('\n')
   // The last 30 lines, without the job and step columns.
   expect(shown).toContain('line 40')
@@ -807,5 +809,18 @@ test('CI detail: a log that can\'t be fetched says why', async ($, on) => {
   const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
   await ticket.press({ key: 'ci-log:777' })
   expect((await texts(ticket)).join('\n')).toContain("Couldn't fetch the log: failed to get run log: log not found")
+  await ticket.unmount()
+})
+
+test('CI detail: a cancelled job has no log to show', async ($, on) => {
+  const cancelled = { __typename: 'CheckRun', name: 'deploy', status: 'COMPLETED', conclusion: 'CANCELLED', startedAt: null, completedAt: null, detailsUrl: 'https://ci.example/deploy', databaseId: 900, checkSuite: { app: { slug: 'github-actions' } } }
+  fakeGitHub(on, [], { checks: [cancelled] })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  expect((await texts(ticket)).join('\n')).toContain('✗ deploy cancelled')
+  expect(await ticket.find({ key: 'ci-log:900' })).toBeUndefined()
   await ticket.unmount()
 })

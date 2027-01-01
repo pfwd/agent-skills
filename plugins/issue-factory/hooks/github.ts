@@ -5,18 +5,28 @@ import type { Config } from './model'
 
 export type Run = (argv: string[], cwd?: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 
-export const PR_FIELDS = `
+/**
+ * The PR fields the panes read. `withChecks` adds each check's timings, link and job for the
+ * ticket's CI section; the dashboard's rows don't draw them, so their queries leave them out.
+ */
+const prFields = (withChecks: boolean) => `
 fragment P on PullRequest {
   number title url state isDraft body baseRefName headRefName headRefOid
+  repository { nameWithOwner }
   mergeable mergeStateStatus reviewDecision
   closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
     contexts(first: 60) { nodes { __typename
-      ... on CheckRun { name conclusion status startedAt completedAt detailsUrl databaseId checkSuite { app { slug } } }
-      ... on StatusContext { context state targetUrl } } } } } } }
+      ... on CheckRun { name conclusion status ${withChecks ? 'startedAt completedAt detailsUrl databaseId checkSuite { app { slug } }' : ''} }
+      ... on StatusContext { context state ${withChecks ? 'targetUrl' : ''} } } } } } } }
   reviewThreads(first: 60) { nodes { isResolved path
     comments(first: 1) { nodes { body author { login } } } } }
 }`
+
+/** The ticket's PR fields, with each check's detail. */
+export const PR_FIELDS = prFields(true)
+/** The dashboard rows' PR fields, without it. */
+export const PR_ROW_FIELDS = prFields(false)
 
 export const REF = 'number title state repository { nameWithOwner }'
 
@@ -142,6 +152,7 @@ export function toPr(p: Json, repo: string, issue: number): PullRequest {
     failing,
     pending,
     checkList,
+    repo: p.repository?.nameWithOwner,
     unresolved,
     hasTesting: /^#{1,4}\s*Testing\b/im.test(body),
     closesIssue:

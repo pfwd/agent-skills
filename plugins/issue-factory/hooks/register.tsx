@@ -20,7 +20,7 @@ const SPLIT_COLUMNS = 120
 
 // Change a tag when that value's fields change: it declines what an earlier version stored.
 const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-2' })
-const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-2' })
+const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-3' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
 const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-3' })
 const NO_FILTER: BoardFilter = { section: '', text: '', repo: '', view: 'recent', milestone: '' }
@@ -325,7 +325,9 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
   // marked. Not for a drop-down or the search box, where the person is still working; and not
   // if another change came since, which has moved on.
   const first = latestBoard?.rows[0]
-  if (patch.section !== undefined && latestFilter === next && first) {
+  // Only onto the new tab's rows: a failed fetch leaves the previous tab's board in place.
+  const isLoaded = latestBoard?.filter.section === sectionOf(next)
+  if (patch.section !== undefined && latestFilter === next && isLoaded && first) {
     await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
   }
 }
@@ -393,9 +395,11 @@ const MAX_LOGS = 20
 // The logs as last written (a dispatch reads `$.state` as it began).
 let latestLogs: Record<string, JobLog> | undefined
 
-async function writeLogs($: EngineInterface, fn: (all: Record<string, JobLog>) => Record<string, JobLog>) {
+async function writeLogs($: EngineInterface, fn: (all: Record<string, JobLog>) => Record<string, JobLog>, touched?: string) {
   const base = latestLogs ?? (await read($, logsAtom)) ?? {}
-  const next = fn(base)
+  const changed = fn(base)
+  // The log just used moves to the end, so the least recently used goes first.
+  const next = touched && touched in changed ? { ...Object.fromEntries(Object.entries(changed).filter(([k]) => k !== touched)), [touched]: changed[touched]! } : changed
   const keys = Object.keys(next)
   const kept = keys.length > MAX_LOGS ? Object.fromEntries(keys.slice(-MAX_LOGS).map(k => [k, next[k]!])) : next
   latestLogs = kept
@@ -411,20 +415,25 @@ async function toggleLog($: EngineInterface, repo: string, jobId: number) {
   const all = latestLogs ?? (await read($, logsAtom)) ?? {}
   const had = all[key]
   if (had && (had.text !== undefined || had.isLoading)) {
-    await writeLogs($, l => ({ ...l, [key]: { ...had, isOpen: !had.isOpen } }))
+    await writeLogs($, l => ({ ...l, [key]: { ...had, isOpen: !had.isOpen } }), key)
 
     return
   }
-  await writeLogs($, l => ({ ...l, [key]: { isOpen: true, isLoading: true } }))
+  await writeLogs($, l => ({ ...l, [key]: { isOpen: true, isLoading: true } }), key)
+  // Only the tail is kept, so it is taken on the host: a long log would be cut at the start
+  // of what the plugin reads, and its end, where the error is, lost. The id and repo go as
+  // arguments, never as shell text; pipefail keeps gh's own failure.
   const out = await $.process
-    .run(['gh', 'run', 'view', '--job', String(jobId), '--log-failed', '-R', repo], { timeoutMs: 60_000 })
+    .run(['bash', '-c', 'set -o pipefail; gh run view --job "$1" --log-failed -R "$2" | tail -n 200', 'job-log', String(jobId), repo], { timeoutMs: 60_000 })
     .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }))
+  // A hide pressed while it loaded stands.
+  const isOpen = (latestLogs ?? {})[key]?.isOpen ?? true
   if (out.exitCode !== 0) {
-    await writeLogs($, l => ({ ...l, [key]: { isOpen: true, error: out.stderr.trim().split('\n')[0] || `gh exited ${out.exitCode}` } }))
+    await writeLogs($, l => ({ ...l, [key]: { isOpen, error: out.stderr.trim().split('\n')[0] || `gh exited ${out.exitCode}` } }))
 
     return
   }
-  await writeLogs($, l => ({ ...l, [key]: { isOpen: true, text: tailOfLog(out.stdout) } }))
+  await writeLogs($, l => ({ ...l, [key]: { isOpen, text: tailOfLog(out.stdout) } }))
 }
 
 /** A `--log-failed` log's last lines, each without the job and step columns before it. */
@@ -498,6 +507,8 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { ke
   const cols = Math.max(20, opts.columns ?? e.props.bodyColumns ?? 60)
   const keys = opts.keys ?? true
   const logs = (await read($, logsAtom)) ?? {}
+  // A snapshot stored by an older version may have no check list.
+  const checks = snap?.pr?.checkList ?? []
   const clip = (s: string, n = cols) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
 
   if (!target) {
@@ -626,12 +637,15 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { ke
         </Text>
       ))}
 
-      {pr && pr.checkList.length ? heading(`CI (${pr.checkList.length})`) : null}
+      {checks.length ? heading(`CI (${checks.length})`) : null}
       {pr
-        ? pr.checkList.slice(0, 40).map(c => {
+        ? checks.slice(0, 40).map(c => {
             const isFailed = ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(c.state)
             const isOk = ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(c.state)
-            const log = c.jobId !== undefined ? logs[`${snap.repo}:${c.jobId}`] : undefined
+            // Only a job that failed has failed steps for --log-failed to show.
+            const hasLog = c.jobId !== undefined && ['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE'].includes(c.state)
+            const ciRepo = pr.repo ?? snap.repo
+            const log = c.jobId !== undefined ? logs[`${ciRepo}:${c.jobId}`] : undefined
 
             return (
               <Box flexDirection="column">
@@ -645,8 +659,8 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { ke
                     </Text>
                   </Text>
                   {c.url ? <Link key={`ci-url:${c.name}:${c.jobId ?? ''}`} href={c.url} label="run" /> : null}
-                  {isFailed && c.jobId !== undefined ? (
-                    <Button key={`ci-log:${c.jobId}`} plain label={log?.isOpen ? 'hide log' : 'show log'} onPress={() => toggleLog($, snap.repo, c.jobId!)} />
+                  {hasLog ? (
+                    <Button key={`ci-log:${c.jobId}`} plain label={log?.isOpen ? 'hide log' : 'show log'} onPress={() => toggleLog($, ciRepo, c.jobId!)} />
                   ) : null}
                 </Box>
                 {log?.isOpen ? (
