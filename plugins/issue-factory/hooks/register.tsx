@@ -939,6 +939,9 @@ export const register: Register = (on, options) => {
     const isBoard = section === BOARD_SECTION
     const isReleases = section === RELEASES_SECTION
     const isStale = !!board && !!board.filter && !sameFilter(board.filter, { ...filter, section })
+    // A stale board that is itself a Releases list (another repo picked) is still drawn, as the
+    // previous view; a list tab's board is not drawn on Releases at all.
+    const isOldReleases = isStale && board?.filter.section === RELEASES_SECTION
     const rows = board?.rows ?? []
     const selected = (await read($, selectedAtom)) ?? (rows[0] ? rowKey(rows[0]) : null)
     const counts = boardCounts(rows)
@@ -996,7 +999,7 @@ export const register: Register = (on, options) => {
           <Text dimColor>
             {' '}
             {isReleases
-              ? isStale
+              ? isStale && !isOldReleases
                 ? ''
                 : `· ${board?.releases?.length ?? 0} ${board?.releases?.length === 1 ? 'repo' : 'repos'}`
               : `· ${rows.length} ${rows.length === 1 ? 'item' : 'items'}`}
@@ -1055,8 +1058,8 @@ export const register: Register = (on, options) => {
 
         {isStale ? (
           <Text color="warning">
-            {/* Releases draws nothing of the previous view, so it says only what's happening. */}
-            {isReleases
+            {/* Over a list tab's board, Releases draws none of it, so it says only what's happening. */}
+            {isReleases && !isOldReleases
               ? status?.error
                 ? `Couldn't load the releases (${clip(status.error, listCols - 40)}).`
                 : 'Loading the releases…'
@@ -1139,7 +1142,7 @@ export const register: Register = (on, options) => {
         </Box>
         <Text dimColor>
           {isReleases ? '' : 'Enter opens the selected row · '}
-          {board && !isStale ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
+          {board && (!isStale || isOldReleases || !isReleases) ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
           {status?.error ? ` · ${clip(status.error, listCols - 30)}` : ''}
         </Text>
       </Box>

@@ -77,8 +77,10 @@ type FakeOptions = {
   releases?: Record<string, { releases?: { tagName: string; createdAt: string; isDraft?: boolean; isPrerelease?: boolean }[]; release?: { tagName: string; createdAt: string }; tag?: { name: string; date: string }; prs: { number: number; title: string; mergedAt: string; labels: string[] }[]; total?: number; labelled?: number }>
   /** The release searches' queries. */
   releaseQueries?: string[]
-  /** Makes the releases' repo query fail. */
-  releasesFail?: boolean
+  /** Makes the releases' repo query fail while on. */
+  releasesFail?: boolean | { isOn: boolean }
+  /** Holds the releases' repo query until it resolves. */
+  holdReleases?: Promise<void>
   /** The repo the ticket's PR is in, when it isn't the issue's. */
   prRepo?: string
 }
@@ -109,7 +111,8 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
       // The PR below a stacked one: still open.
       return ok({ s0: { pullRequests: { nodes: [{ number: 60, title: 'Bump deps', state: 'OPEN' }] } } })
     }
-    if (argv.includes('defaultBranchRef') && fake.releasesFail) {
+    if (argv.includes('defaultBranchRef')) await fake.holdReleases
+    if (argv.includes('defaultBranchRef') && (fake.releasesFail === true || (typeof fake.releasesFail === 'object' && fake.releasesFail.isOn))) {
       return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv.includes('defaultBranchRef')) {
@@ -1070,5 +1073,45 @@ test('releases: repos past the limit are said to be left out', { options: { ...B
   const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   await ui.press({ key: 'tab:Releases' })
   expect((await texts(ui)).join('\n')).toContain('…and 3 more repos')
+  await ui.unmount()
+})
+
+test('releases: while it loads over a list tab it says so, and titles use the full width', { options: BOARD_OPTIONS }, async ($, on) => {
+  let release = () => {}
+  const holdReleases = new Promise<void>(r => (release = r))
+  const long = 'A'.repeat(110)
+  fakeGitHub(on, [], { holdReleases, releases: { 'o/app': { release: { tagName: 'v1.0.0', createdAt: '2026-12-01T00:00:00Z' }, prs: [{ number: 5, title: long, mergedAt: '2026-12-02T00:00:00Z', labels: [] }] } } })
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...WIDE, surface: 'terminal' })
+  const pressing = ui.press({ key: 'tab:Releases' })
+  await clock.settle()
+  const loading = (await texts(ui)).join('\n')
+  expect(loading).toContain('Loading the releases…')
+  expect(loading).not.toContain('showing the previous one')
+  release()
+  await pressing
+  // 160 columns, no ticket side: a title is cut near the full width, not half of it.
+  const label = (await ui.findAll({ type: 'Link' })).map(l => String(l.props.label)).find(l => l.includes('#5 '))!
+  expect(label.length).toBeGreaterThan(100)
+  await ui.unmount()
+})
+
+test('releases: another repo picked that fails to load keeps the previous list, marked as such', { options: BOARD_OPTIONS }, async ($, on) => {
+  const releasesFail = { isOn: false }
+  fakeGitHub(on, [], { releasesFail, releases: RELEASES })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  releasesFail.isOn = true
+  await ui.select({ key: 'repo', value: 'o/app' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  expect(all).toContain('· 2 repos')
   await ui.unmount()
 })
