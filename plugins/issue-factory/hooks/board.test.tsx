@@ -964,6 +964,13 @@ test('the dashboard rows\' queries leave out the per-check detail the ticket ask
   const items = sent.find(q => q.includes('items(first: 50'))!
   expect(items).not.toContain('databaseId')
   expect(items).not.toContain('startedAt')
+  // The search sections' rows too.
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:My PRs' })
+  await ui.unmount()
+  const search = sent.find(q => q.includes('search(type: ISSUE'))!
+  expect(search).not.toContain('databaseId')
+  expect(search).not.toContain('startedAt')
   await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
   expect(sent.find(q => q.includes('issue(number: $n)'))).toContain('databaseId')
 })
