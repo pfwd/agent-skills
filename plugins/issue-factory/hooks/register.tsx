@@ -887,7 +887,7 @@ export const register: Register = (on, options) => {
     const cols = Math.max(30, e.props.bodyColumns ?? 80)
     // Wide enough, the list and the selected ticket side by side, as gh-dash's preview.
     const isSplit = cols >= SPLIT_COLUMNS
-    const listCols = isSplit ? Math.floor(cols * 0.5) : cols
+    const listCols = isSplit && sectionOf(filter) !== RELEASES_SECTION ? Math.floor(cols * 0.5) : cols
     const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
     const heading = (s: string) => (
       <Box marginTop={1}>
@@ -996,7 +996,9 @@ export const register: Register = (on, options) => {
           <Text dimColor>
             {' '}
             {isReleases
-              ? `· ${board?.releases?.length ?? 0} ${board?.releases?.length === 1 ? 'repo' : 'repos'}`
+              ? isStale
+                ? ''
+                : `· ${board?.releases?.length ?? 0} ${board?.releases?.length === 1 ? 'repo' : 'repos'}`
               : `· ${rows.length} ${rows.length === 1 ? 'item' : 'items'}`}
             {status?.isLoading ? ' · loading…' : ''}
           </Text>
@@ -1053,8 +1055,12 @@ export const register: Register = (on, options) => {
 
         {isStale ? (
           <Text color="warning">
-            {status?.error ? `Couldn't load this view (${clip(status.error, listCols - 40)}): ` : 'Loading this view: '}
-            showing the previous one.
+            {/* Releases draws nothing of the previous view, so it says only what's happening. */}
+            {isReleases
+              ? status?.error
+                ? `Couldn't load the releases (${clip(status.error, listCols - 40)}).`
+                : 'Loading the releases…'
+              : `${status?.error ? `Couldn't load this view (${clip(status.error, listCols - 40)}): ` : 'Loading this view: '}showing the previous one.`}
           </Text>
         ) : null}
 
@@ -1133,7 +1139,7 @@ export const register: Register = (on, options) => {
         </Box>
         <Text dimColor>
           {isReleases ? '' : 'Enter opens the selected row · '}
-          {board ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
+          {board && !isStale ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
           {status?.error ? ` · ${clip(status.error, listCols - 30)}` : ''}
         </Text>
       </Box>
