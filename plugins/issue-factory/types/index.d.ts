@@ -86,6 +86,8 @@ export type FetchStatus = { isLoading: boolean; error?: string }
 export type BoardView = 'recent' | 'milestone' | 'all'
 
 export type BoardFilter = {
+  /** The dashboard tab: `Board`, or a section's name. */
+  section: string
   text: string
   /** owner/name, or empty for every repo. */
   repo: string
@@ -111,6 +113,8 @@ export type BoardRow = {
   verdict: 'ready' | 'blocked' | 'pending' | 'none' | 'merged'
   /** The PR's number, for an issue row with a PR. */
   pr?: number
+  /** The PR's branch, for copying. */
+  branch?: string
   /** For a PR row whose issue isn't listed: the issue it closes, which pressing the row opens. */
   opens?: { repo: string; number: number }
 }
@@ -150,6 +154,8 @@ declare module 'claude-code' {
       boardStatus: FetchStatus
       /** The row the dashboard shows the ticket of, `owner/name#n`; null for the list. */
       boardDetail: Shaped<string | null>
+      /** The selected row, by key, for the dashboard's keys. */
+      boardSelected: Shaped<string | null>
     }
   }
 }

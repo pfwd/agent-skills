@@ -3,7 +3,7 @@ import type { Board, BoardFilter, BoardRow, Milestone, Snapshot } from '../types
 import { graphql, PR_FIELDS, REF, single, toPr, toRef } from './github'
 import type { Run } from './github'
 import { boardQueries, boardRow, currentMilestone, filterableMilestone, REPO, STAGE_ORDER } from './model'
-import type { Config } from './model'
+import type { Config, Section } from './model'
 
 type Json = any
 
@@ -167,6 +167,16 @@ export async function fetchBoard(run: Run, cfg: Config, filter: BoardFilter, rev
     }
   }
 
+  const rows = await rowsOf(run, cfg, issues, prs, reviewOf)
+
+  return { title, rows: sortRows(rows), repos, milestones, milestone, filter, isTruncated, fetchedAt: now }
+}
+
+/**
+ * Rows for fetched issues and PRs (by `owner/name#n`): a PR that closes a listed issue folds
+ * into its row, a PR whose issue isn't listed opens that issue, one that closes none stands alone.
+ */
+async function rowsOf(run: Run, cfg: Config, issues: Map<string, Json>, prs: Map<string, Json>, reviewOf: ReviewOf): Promise<BoardRow[]> {
   const snaps: Snapshot[] = []
   for (const it of issues.values()) {
     const repo: string = it.repository.nameWithOwner
@@ -197,7 +207,60 @@ export async function fetchBoard(run: Run, cfg: Config, filter: BoardFilter, rev
     rows.push(issue ? { ...row, opens: issue } : row)
   }
 
-  return { title, rows: sortRows(rows), repos, milestones, milestone, filter, isTruncated, fetchedAt: now }
+  return rows
+}
+
+const searchQuery = `
+query($q: String!, $after: String) {
+  search(type: ISSUE, query: $q, first: ${PAGE}, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { __typename
+      ... on Issue {
+        number title url state body
+        repository { nameWithOwner }
+        milestone { title }
+        blockedBy(first: 20) { nodes { ${REF} } }
+        closedByPullRequestsReferences(first: 3, includeClosedPrs: true) { nodes { ...P } }
+      }
+      ... on PullRequest { ...P repository { nameWithOwner } milestone { title } }
+    }
+  }
+}
+${PR_FIELDS}`
+
+/** Pages of a search, so one refresh stays bounded. */
+const SEARCH_PAGES = 2
+
+/**
+ * A search section's rows: its query, narrowed by the search box and the repo picked, across any
+ * repo the token can read. The repo drop-down offers the `repos` setting, or the repos found.
+ */
+export async function fetchSearch(run: Run, cfg: Config, filter: BoardFilter, section: Section, reviewOf: ReviewOf, now: number): Promise<Board> {
+  const q = [section.query, filter.repo && REPO.test(filter.repo) ? `repo:${filter.repo}` : '', filter.text.trim()].filter(Boolean).join(' ')
+  const issues = new Map<string, Json>()
+  const prs = new Map<string, Json>()
+  let isTruncated = false
+  let after: string | null = null
+  for (let page = 0; page < SEARCH_PAGES; page++) {
+    const res = await graphql(run, searchQuery, { q, after })
+    const search = res?.data?.search
+    if (!search) throw new Error(res?.errors?.[0]?.message ?? `The search for ${section.name} failed`)
+    for (const c of search.nodes ?? []) {
+      const repo: string | undefined = c?.repository?.nameWithOwner
+      if (!repo || (filter.repo && repo !== filter.repo)) continue
+      if (cfg.repos.length && !cfg.repos.includes(repo)) continue
+      if (c.__typename === 'Issue') issues.set(keyOf(repo, c.number), c)
+      else if (c.__typename === 'PullRequest') prs.set(keyOf(repo, c.number), c)
+    }
+    if (!search.pageInfo?.hasNextPage) break
+    after = search.pageInfo.endCursor
+    if (page === SEARCH_PAGES - 1) isTruncated = true
+  }
+  const rows = await rowsOf(run, cfg, issues, prs, reviewOf)
+  const found = [...new Set(rows.map(r => r.repo))].sort()
+  const repos = cfg.repos.length ? cfg.repos : [...new Set([...found, ...(filter.repo ? [filter.repo] : [])])].sort()
+
+  return { title: section.name, rows: sortRows(rows), repos, milestones: [], filter, isTruncated, fetchedAt: now }
 }
 
 /**

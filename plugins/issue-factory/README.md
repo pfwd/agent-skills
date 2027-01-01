@@ -7,7 +7,7 @@ A Claude Code pane that follows the GitHub issue you're working on and shows how
 - **Open questions:** a hold marker in the title (see Settings), missing acceptance criteria, items under an "Open questions" heading, unchecked `- [ ]` tasks, TBD and TODO lines, and unresolved PR review threads.
 - **Dependencies:** blocked by and blocking (GitHub's issue dependencies), parent and sub-issues, the PR stack below and above, and the issues a "Dependencies" section names, each with its state.
 
-- **Dashboard** (`/factory board`): every issue and PR on a GitHub Projects board, each with its current stage and merge verdict, under a snapshot that counts them by stage and by verdict. Search, a repo drop-down and a view (the last 14 days, a milestone, or all) narrow it; pressing a row shows its ticket in the dashboard (← Board goes back) and pins the ticket pane to it.
+- **Dashboard** (`/factory board`): tabs for a GitHub Projects board and for saved searches across any repo, in the manner of gh-dash. Every issue and PR, each with its current stage and merge verdict, under a snapshot that counts them by stage and by verdict. Search, a repo drop-down and a view (the last 14 days, a milestone, or all) narrow it; pressing a row shows its ticket in the dashboard (← Board goes back) and pins the ticket pane to it.
 
 It reads the issue and PR with `gh`, and works with the issue forms and lifecycle the [skills in this repo](../../README.md) describe (`plan-ticket`, `grill-me`, `independent-review`, `stacks-and-worktrees`), but needs none of them.
 
@@ -35,6 +35,9 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
   - **All**: everything on the board, up to 200 items a view.
 
   The search box takes GitHub's project filter syntax (words, `label:bug`, `assignee:@me`). A PR that closes an issue on the board folds into that issue's row; one that closes no issue is a row of its own, and shows the PR's own ticket. The dashboard refreshes every five minutes while open.
+- The dashboard's tabs: **Board** (when `boardOwner` and `boardNumber` are set), then the `sections` searches, by default **My PRs**, **Needs my review**, **Involved** and **Assigned**. A search reaches any repo the signed-in account can read, narrowed by `repos` when that's set.
+- At 120 columns and wider the dashboard draws the list and the selected row's ticket side by side; narrower, the ticket replaces the list, with ← Board.
+- Keys, while the pane holds the keyboard: `j` and `k` move the selection (side by side, the ticket follows it), Enter opens it, `o` opens it in the browser, `c` copies its PR's branch, `y` copies its URL, `r` refreshes, `s` goes to the search box, and `1` to `9` switch tabs. The ticket pane has `o`, `c` and `y` too. None of them writes to GitHub.
 - `/factory refresh` reloads. The pane also refreshes every two minutes, and a few seconds after `gh pr`, `gh issue`, `gh stack`, `gh project` and `git push` commands.
 
 ## Settings
@@ -51,6 +54,7 @@ Set them in `/config`. They're stored in settings under `pluginConfigs["issue-fa
 | `boardOwner` | empty | The organisation or user owning the board the dashboard lists. |
 | `boardNumber` | empty | That board's number, as in its URL. |
 | `repos` | empty | Repos (`owner/name`, comma-separated) the dashboard offers and lists; empty, every repo on the board. |
+| `sections` | the four above | The dashboard's search tabs, as `Name=query` pairs separated by `;`, e.g. `Bugs=is:issue is:open label:bug`. |
 | `holdMarkers` | empty | Title markers, comma-separated, meaning the issue has decisions to settle before planning (for example `[Needs decision]`). |
 | `worktreeGlob` | empty | A glob, relative to the session's folder, matching the git worktrees feature work happens in (for example `worktrees/*`). Shows which one holds the branch and whether it's released; empty skips that stage. |
 

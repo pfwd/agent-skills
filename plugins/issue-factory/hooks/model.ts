@@ -20,6 +20,39 @@ export type Config = {
   boardNumber?: number
   /** The repos the dashboard offers and lists, `owner/name`; empty, every repo on the board. */
   repos: string[]
+  /** The dashboard's saved GitHub searches, each a tab beside the board's. */
+  sections: Section[]
+}
+
+/** A dashboard tab: a name and a GitHub search (issues and PRs, any repo). */
+export type Section = { name: string; query: string }
+
+/** The tab that lists the project board rather than a search. */
+export const BOARD_SECTION = 'Board'
+
+export const DEFAULT_SECTIONS: Section[] = [
+  { name: 'My PRs', query: 'is:pr is:open author:@me' },
+  { name: 'Needs my review', query: 'is:pr is:open review-requested:@me' },
+  { name: 'Involved', query: 'is:open involves:@me' },
+  { name: 'Assigned', query: 'is:issue is:open assignee:@me' },
+]
+
+/**
+ * Sections as the setting writes them: `Name=query` pairs separated by `;`, e.g.
+ * `My PRs=is:pr is:open author:@me; Bugs=is:issue is:open label:bug`. Empty, the defaults;
+ * a pair with no name or no query is dropped, and so is a second tab of the same name.
+ */
+export function parseSections(setting: string): Section[] {
+  if (!setting.trim()) return DEFAULT_SECTIONS
+  const out: Section[] = []
+  for (const pair of setting.split(';')) {
+    const at = pair.indexOf('=')
+    const name = at < 0 ? '' : pair.slice(0, at).trim()
+    const query = at < 0 ? '' : pair.slice(at + 1).trim()
+    if (name && query && name !== BOARD_SECTION && !out.some(s => s.name === name)) out.push({ name, query })
+  }
+
+  return out
 }
 
 export const DEFAULTS: Config = {
@@ -32,6 +65,7 @@ export const DEFAULTS: Config = {
   holdMarkers: [],
   boardOwner: '',
   repos: [],
+  sections: DEFAULT_SECTIONS,
 }
 
 const list = (s: string) =>
@@ -72,6 +106,7 @@ export function configFrom(options: Readonly<Record<string, unknown>> | undefine
     boardOwner: str('boardOwner', ''),
     boardNumber: boardNumber(options?.boardNumber),
     repos: list(str('repos', '')).filter(r => REPO.test(r)),
+    sections: parseSections(str('sections', '')),
   }
 }
 
@@ -428,6 +463,7 @@ export function boardRow(snap: Snapshot, cfg: Config = DEFAULTS): BoardRow {
     stageState: current?.state ?? 'done',
     verdict: mergeChecks(snap, cfg).verdict,
     pr: snap.isPr ? undefined : snap.pr?.number,
+    branch: snap.pr?.head,
   }
 }
 
