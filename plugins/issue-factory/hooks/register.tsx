@@ -318,9 +318,13 @@ async function setFilter($: EngineInterface, patch: Partial<BoardFilter>) {
   latestFilter = next
   await update($, filterAtom, () => next)
   await refreshBoard($)
-  // The ring goes with the marker, so Enter opens the row marked.
+  // On a tab change the ring goes to the first row with the marker, so Enter opens the row
+  // marked. Not for a drop-down or the search box, where the person is still working; and not
+  // if another change came since, which has moved on.
   const first = latestBoard?.rows[0]
-  if (first) await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
+  if (patch.section !== undefined && latestFilter === next && first) {
+    await $.ui.focus({ requestId: BOARD, key: rowKey(first) }).catch(() => undefined)
+  }
 }
 
 /** The dashboard's tabs: the board's, when one is set, then the search sections. */
