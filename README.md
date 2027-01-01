@@ -19,6 +19,14 @@ Generic skills for AI coding agents, for PHP and React projects. Each skill is a
 | [docs-drift-check](skills/docs-drift-check/SKILL.md) | Checks every concrete claim in READMEs, docs, ADRs and agent skills against the code, then fixes or flags what's stale. |
 | [tech-debt-triage](skills/tech-debt-triage/SKILL.md) | Gathers TODOs, baselines, skipped tests, deprecations and follow-ups, ranks them by risk and cost, and proposes fix, file or accept. |
 
+## Plugins
+
+Claude Code plugins, listed in this repo's [marketplace](.claude-plugin/marketplace.json). Install one at the prompt of a terminal session with `/plugin install <name> --marketplace pfwd/agent-skills`.
+
+| Plugin | What it does |
+|---|---|
+| [issue-factory](plugins/issue-factory/README.md) | A pane beside the chat that follows the GitHub issue you're working on: its stage from ticket to merge, open questions, dependencies and a merge checklist. |
+
 ## Using them in a project
 
 The skills are meant to be pinned, not tracked live, so a change here can't silently change how a project's agents work.
