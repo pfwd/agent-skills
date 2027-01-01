@@ -408,7 +408,7 @@ async function toggleLog($: EngineInterface, repo: string, jobId: number) {
   // of what the plugin reads, and its end, where the error is, lost. The id and repo go as
   // arguments, never as shell text; pipefail keeps gh's own failure.
   const out = await $.process
-    .run(['bash', '-c', 'set -o pipefail; gh run view --job "$1" --log-failed -R "$2" | tail -n 200', 'job-log', String(jobId), repo], { timeoutMs: 60_000 })
+    .run(['bash', '-c', 'set -o pipefail; gh run view --job "$1" --log-failed -R "$2" | tail -n 200 | tail -c 262144', 'job-log', String(jobId), repo], { timeoutMs: 60_000 })
     .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }))
   // A hide pressed while it loaded stands.
   const isOpen = (latestLogs ?? {})[key]?.isOpen ?? true

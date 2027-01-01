@@ -73,6 +73,8 @@ type FakeOptions = {
   checks?: unknown[]
   /** Makes `gh run view` fail. */
   logFails?: boolean
+  /** The repo the ticket's PR is in, when it isn't the issue's. */
+  prRepo?: string
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -143,7 +145,7 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
       const base = ITEMS[0]!.content as Record<string, unknown>
       const rollup = fake.checks ? { state: 'FAILURE', contexts: { nodes: fake.checks } } : undefined
       const issue = rollup
-        ? { ...base, closedByPullRequestsReferences: { nodes: [P(51, { isDraft: true, commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] } })] } }
+        ? { ...base, closedByPullRequestsReferences: { nodes: [P(51, { isDraft: true, commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] }, ...(fake.prRepo ? { repository: { nameWithOwner: fake.prRepo } } : {}) })] } }
         : base
 
       return ok({ repository: { issue: { ...issue, labels: { nodes: [] }, assignees: { nodes: [] }, subIssues: { nodes: [] }, blocking: { nodes: [] } }, byBranch: { nodes: [] } } })
@@ -823,4 +825,31 @@ test('CI detail: a cancelled job has no log to show', async ($, on) => {
   expect((await texts(ticket)).join('\n')).toContain('✗ deploy cancelled')
   expect(await ticket.find({ key: 'ci-log:900' })).toBeUndefined()
   await ticket.unmount()
+})
+
+test('CI detail: a PR in another repo has its logs fetched from that repo', async ($, on) => {
+  const commands: string[] = []
+  fakeGitHub(on, [], { checks: CHECKS, commands, prRepo: 'o/api' })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  await ticket.press({ key: 'ci-log:777' })
+  expect(commands).toEqual(['gh run view 777 o/api'])
+  await ticket.unmount()
+})
+
+test('the dashboard rows\' queries leave out the per-check detail the ticket asks for', { options: BOARD_OPTIONS }, async ($, on) => {
+  const sent: string[] = []
+  fakeGitHub(on, [], { sent })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const items = sent.find(q => q.includes('items(first: 50'))!
+  expect(items).not.toContain('databaseId')
+  expect(items).not.toContain('startedAt')
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  expect(sent.find(q => q.includes('issue(number: $n)'))).toContain('databaseId')
 })
