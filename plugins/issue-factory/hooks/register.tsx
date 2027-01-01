@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
-import type { Board, BoardFilter, BoardRow, Ref, Snapshot, Target } from '../types'
+import type { Board, BoardFilter, BoardRow, JobLog, Ref, Snapshot, Target } from '../types'
 import { fetchBoard, fetchSearch } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
@@ -20,11 +20,12 @@ const SPLIT_COLUMNS = 120
 
 // Change a tag when that value's fields change: it declines what an earlier version stored.
 const targetAtom = atom({ plugin: 'issue-factory', key: 'target' } as const, null, { shape: 'target-2' })
-const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-2' })
+const snapAtom = atom({ plugin: 'issue-factory', key: 'snapshot' } as const, null, { shape: 'snapshot-3' })
 const statusRef = { plugin: 'issue-factory', key: 'status' } as const
 const boardAtom = atom({ plugin: 'issue-factory', key: 'board' } as const, null, { shape: 'board-3' })
 const NO_FILTER: BoardFilter = { section: '', text: '', repo: '', view: 'recent', milestone: '' }
 const filterAtom = atom({ plugin: 'issue-factory', key: 'boardFilter' } as const, NO_FILTER, { shape: 'board-filter-2' })
+const logsAtom = atom({ plugin: 'issue-factory', key: 'jobLogs' } as const, {}, { shape: 'job-logs-1' })
 const selectedAtom = atom({ plugin: 'issue-factory', key: 'boardSelected' } as const, null, { shape: 'board-selected-1' })
 const boardStatusRef = { plugin: 'issue-factory', key: 'boardStatus' } as const
 const detailAtom = atom({ plugin: 'issue-factory', key: 'boardDetail' } as const, null, { shape: 'board-detail-2' })
@@ -370,6 +371,67 @@ async function selectedRow($: EngineInterface): Promise<BoardRow | undefined> {
   return rows.find(r => rowKey(r) === current) ?? rows[0]
 }
 
+/** The last lines of a failed job's log the ticket shows. */
+const LOG_LINES = 30
+/** Logs kept at once, oldest dropped first. */
+const MAX_LOGS = 20
+
+// The logs as last written (a dispatch reads `$.state` as it began).
+let latestLogs: Record<string, JobLog> | undefined
+
+async function writeLogs($: EngineInterface, fn: (all: Record<string, JobLog>) => Record<string, JobLog>, touched?: string) {
+  const base = latestLogs ?? (await read($, logsAtom)) ?? {}
+  const changed = fn(base)
+  // The log just used moves to the end, so the least recently used goes first.
+  const next = touched && touched in changed ? { ...Object.fromEntries(Object.entries(changed).filter(([k]) => k !== touched)), [touched]: changed[touched]! } : changed
+  const keys = Object.keys(next)
+  const kept = keys.length > MAX_LOGS ? Object.fromEntries(keys.slice(-MAX_LOGS).map(k => [k, next[k]!])) : next
+  latestLogs = kept
+  await update($, logsAtom, () => kept)
+}
+
+/**
+ * Shows or hides a failed Actions job's log. The first show fetches it (`gh run view --job
+ * <id> --log-failed`) and keeps its last lines; later ones show what was kept.
+ */
+async function toggleLog($: EngineInterface, repo: string, jobId: number) {
+  const key = `${repo}:${jobId}`
+  const all = latestLogs ?? (await read($, logsAtom)) ?? {}
+  const had = all[key]
+  if (had && (had.text !== undefined || had.isLoading)) {
+    await writeLogs($, l => ({ ...l, [key]: { ...had, isOpen: !had.isOpen } }), key)
+
+    return
+  }
+  await writeLogs($, l => ({ ...l, [key]: { isOpen: true, isLoading: true } }), key)
+  // Only the tail is kept, so it is taken on the host: a long log would be cut at the start
+  // of what the plugin reads, and its end, where the error is, lost. The id and repo go as
+  // arguments, never as shell text; pipefail keeps gh's own failure.
+  const out = await $.process
+    .run(['bash', '-c', 'set -o pipefail; gh run view --job "$1" --log-failed -R "$2" | tail -n 200 | tail -c 262144', 'job-log', String(jobId), repo], { timeoutMs: 60_000 })
+    .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }))
+  // A hide pressed while it loaded stands.
+  const isOpen = (latestLogs ?? {})[key]?.isOpen ?? true
+  if (out.exitCode !== 0) {
+    await writeLogs($, l => ({ ...l, [key]: { isOpen, error: out.stderr.trim().split('\n')[0] || `gh exited ${out.exitCode}` } }))
+
+    return
+  }
+  await writeLogs($, l => ({ ...l, [key]: { isOpen, text: tailOfLog(out.stdout) } }))
+}
+
+/** A `--log-failed` log's last lines, each without the job and step columns before it. */
+export function tailOfLog(log: string): string {
+  const lines = log
+    .split(/\r?\n/)
+    .filter(l => l.trim())
+    .map(l => l.split('\t').slice(2).join('\t') || l)
+
+  return lines.slice(-LOG_LINES).join('\n') || '(the log is empty)'
+}
+
+const duration = (s?: number) => (s === undefined ? '' : s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`)
+
 /** Opens an issue or PR in the browser, through `gh`, which knows the signed-in host. */
 async function openInBrowser($: EngineInterface, repo: string, number: number) {
   const out = await $.process.run(['gh', 'browse', String(number), '-R', repo]).catch((err: unknown) => ({ exitCode: 1, stderr: String(err) }))
@@ -428,6 +490,9 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { ke
   const { value: status } = await $.state.get(statusRef)
   const cols = Math.max(20, opts.columns ?? e.props.bodyColumns ?? 60)
   const keys = opts.keys ?? true
+  const logs = (await read($, logsAtom)) ?? {}
+  // A snapshot stored by an older version may have no check list.
+  const checks = snap?.pr?.checkList ?? []
   const clip = (s: string, n = cols) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s)
 
   if (!target) {
@@ -555,6 +620,50 @@ async function ticketView($: EngineInterface, e: RenderInput<'Pane'>, opts: { ke
           {c.note ? <Text dimColor> — {clip(c.note, Math.max(10, cols - c.label.length - 6))}</Text> : null}
         </Text>
       ))}
+
+      {checks.length ? heading(`CI (${checks.length})`) : null}
+      {pr
+        ? checks.slice(0, 40).map(c => {
+            const isFailed = ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(c.state)
+            const isOk = ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(c.state)
+            // Only a job that failed has failed steps for --log-failed to show.
+            const hasLog = c.jobId !== undefined && ['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE'].includes(c.state)
+            const ciRepo = pr.repo ?? snap.repo
+            const log = c.jobId !== undefined ? logs[`${ciRepo}:${c.jobId}`] : undefined
+
+            return (
+              <Box flexDirection="column">
+                <Box flexDirection="row" flexWrap="wrap" gap={1}>
+                  <Text>
+                    <Text color={isOk ? 'success' : isFailed ? 'error' : 'warning'}>{isOk ? '✓' : isFailed ? '✗' : '●'}</Text> {c.name}
+                    <Text dimColor>
+                      {' '}
+                      {c.state.toLowerCase()}
+                      {c.seconds !== undefined ? ` · ${duration(c.seconds)}` : ''}
+                    </Text>
+                  </Text>
+                  {c.url ? <Link key={`ci-url:${c.name}:${c.jobId ?? ''}`} href={c.url} label="run" /> : null}
+                  {hasLog ? (
+                    <Button key={`ci-log:${c.jobId}`} plain label={log?.isOpen ? 'hide log' : 'show log'} onPress={() => toggleLog($, ciRepo, c.jobId!)} />
+                  ) : null}
+                </Box>
+                {log?.isOpen ? (
+                  log.isLoading ? (
+                    <Text dimColor>Fetching the failed log…</Text>
+                  ) : log.error ? (
+                    <Text color="error">Couldn't fetch the log: {log.error}</Text>
+                  ) : (
+                    <Box borderStyle="single" paddingX={1} flexDirection="column">
+                      <Text dimColor mono>
+                        {log.text}
+                      </Text>
+                    </Box>
+                  )
+                ) : null}
+              </Box>
+            )
+          })
+        : null}
 
       {heading(`OPEN QUESTIONS${questions.length || pr?.unresolved.length ? ` (${questions.length + (pr?.unresolved.length ?? 0)})` : ''}`)}
       {questions.length === 0 && !pr?.unresolved.length ? <Text dimColor>None found in the issue or PR.</Text> : null}

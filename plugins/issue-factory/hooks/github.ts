@@ -1,22 +1,32 @@
 // Reads an issue, its PR and the local checkout through `gh` and `git`.
-import type { PullRequest, Ref, Snapshot, Target, Thread } from '../types'
+import type { Check, PullRequest, Ref, Snapshot, Target, Thread } from '../types'
 import { dependencyRefs, repoFromRemote } from './model'
 import type { Config } from './model'
 
 export type Run = (argv: string[], cwd?: string) => Promise<{ exitCode: number; stdout: string; stderr: string }>
 
-export const PR_FIELDS = `
+/**
+ * The PR fields the panes read. `withChecks` adds each check's timings, link and job for the
+ * ticket's CI section; the dashboard's rows don't draw them, so their queries leave them out.
+ */
+const prFields = (withChecks: boolean) => `
 fragment P on PullRequest {
   number title url state isDraft body baseRefName headRefName headRefOid
+  repository { nameWithOwner }
   mergeable mergeStateStatus reviewDecision
   closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
     contexts(first: 60) { nodes { __typename
-      ... on CheckRun { name conclusion status }
-      ... on StatusContext { context state } } } } } } }
+      ... on CheckRun { name conclusion status ${withChecks ? 'startedAt completedAt detailsUrl databaseId checkSuite { app { slug } }' : ''} }
+      ... on StatusContext { context state ${withChecks ? 'targetUrl' : ''} } } } } } } }
   reviewThreads(first: 60) { nodes { isResolved path
     comments(first: 1) { nodes { body author { login } } } } }
 }`
+
+/** The ticket's PR fields, with each check's detail. */
+export const PR_FIELDS = prFields(true)
+/** The dashboard rows' PR fields, without it. */
+export const PR_ROW_FIELDS = prFields(false)
 
 export const REF = 'number title state repository { nameWithOwner }'
 
@@ -100,9 +110,20 @@ export function toPr(p: Json, repo: string, issue: number): PullRequest {
   const contexts: Json[] = rollup?.contexts?.nodes ?? []
   const failing: string[] = []
   const pending: string[] = []
+  const checkList: Check[] = []
   for (const c of contexts) {
     const name = c.name ?? c.context
     const verdict = c.__typename === 'CheckRun' ? (c.status === 'COMPLETED' ? c.conclusion : 'PENDING') : c.state
+    const ran = c.startedAt && c.completedAt ? Math.round((Date.parse(c.completedAt) - Date.parse(c.startedAt)) / 1000) : undefined
+    // Only a GitHub Actions job has a log `gh run view --job` can fetch.
+    const isActions = c.__typename === 'CheckRun' && c.checkSuite?.app?.slug === 'github-actions' && typeof c.databaseId === 'number'
+    checkList.push({
+      name,
+      state: verdict ?? 'UNKNOWN',
+      seconds: Number.isFinite(ran) && ran! >= 0 ? ran : undefined,
+      url: c.detailsUrl ?? c.targetUrl ?? undefined,
+      jobId: isActions ? c.databaseId : undefined,
+    })
     if (['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(verdict)) failing.push(name)
     else if (['PENDING', 'EXPECTED', 'QUEUED', 'IN_PROGRESS', 'WAITING'].includes(verdict)) pending.push(name)
   }
@@ -130,6 +151,8 @@ export function toPr(p: Json, repo: string, issue: number): PullRequest {
     checks: rollup?.state ?? null,
     failing,
     pending,
+    checkList,
+    repo: p.repository?.nameWithOwner,
     unresolved,
     hasTesting: /^#{1,4}\s*Testing\b/im.test(body),
     closesIssue:
