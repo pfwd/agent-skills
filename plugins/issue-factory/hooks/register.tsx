@@ -992,7 +992,7 @@ export const register: Register = (on, options) => {
           <Text dimColor>Set boardOwner (an organisation or user) and boardNumber in /config to add the project board.</Text>
         ) : null}
         <Text weight="bold">
-          {board?.title || section}
+          {isReleases ? RELEASES_SECTION : board?.title || section}
           <Text dimColor>
             {' '}
             {isReleases
@@ -1093,8 +1093,9 @@ export const register: Register = (on, options) => {
 
         {isReleases ? null : heading('SNAPSHOT')}
         {!isReleases && rows.length === 0 ? <Text dimColor>Nothing matches.</Text> : null}
-        {counts.stages.length ? <Text>{counts.stages.map(c => `${c.label} ${c.count}`).join(' · ')}</Text> : null}
-        {v.ready + v.blocked + v.pending + v.merged ? (
+        {/* The board's summaries are a list tab's: on Releases they'd be the previous tab's. */}
+        {!isReleases && counts.stages.length ? <Text>{counts.stages.map(c => `${c.label} ${c.count}`).join(' · ')}</Text> : null}
+        {!isReleases && v.ready + v.blocked + v.pending + v.merged ? (
           <Text>
             PRs: <Text color="success">{v.ready} ready</Text> · <Text color="warning">{v.blocked} blocked</Text> · <Text dimColor>{v.pending} waiting</Text> ·{' '}
             <Text color="merged">{v.merged} merged</Text>
@@ -1118,7 +1119,7 @@ export const register: Register = (on, options) => {
           )
         })}
         {!isReleases && rows.length > 150 ? <Text dimColor>…and {rows.length - 150} more: narrow the filter.</Text> : null}
-        {board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
+        {!isReleases && board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
 
         <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
           {/* The row keys act on the list's rows, which the Releases tab doesn't have. */}
@@ -1138,7 +1139,8 @@ export const register: Register = (on, options) => {
       </Box>
     )
 
-    if (!isSplit) return list
+    // Releases has no rows to open, so no ticket beside it.
+    if (!isSplit || isReleases) return list
 
     return (
       <Box flexDirection="row" gap={2}>

@@ -68,10 +68,6 @@ export function groupPrs<T extends { labels: string[] }>(prs: readonly T[], grou
   return [...out, { name: 'Other', prs: other }].filter(g => g.prs.length)
 }
 
-/**
- * The next version after `tag` (`v1.2.3` or `1.2.3`): a major bump for a major label, minor for a
- * minor label, otherwise a patch. Undefined for a tag that isn't a semantic version, or no PRs.
- */
 /** `v1.2.3` or `1.2.3` as its three numbers; undefined otherwise. */
 export function semver(tag: string): number[] | undefined {
   const m = tag.match(/^v?(\d+)\.(\d+)\.(\d+)$/)
@@ -79,6 +75,10 @@ export function semver(tag: string): number[] | undefined {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined
 }
 
+/**
+ * The next version after `tag` (`v1.2.3` or `1.2.3`): a major bump for a major label, minor for a
+ * minor label, otherwise a patch. Undefined for a tag that isn't a semantic version, or no PRs.
+ */
 export function nextVersion(tag: string | undefined, prs: readonly { labels: string[] }[], major: readonly string[], minor: readonly string[]): string | undefined {
   const m = tag?.match(/^(v?)(\d+)\.(\d+)\.(\d+)$/)
   if (!m || !prs.length) return undefined

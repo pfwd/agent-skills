@@ -77,6 +77,8 @@ type FakeOptions = {
   releases?: Record<string, { releases?: { tagName: string; createdAt: string; isDraft?: boolean; isPrerelease?: boolean }[]; release?: { tagName: string; createdAt: string }; tag?: { name: string; date: string }; prs: { number: number; title: string; mergedAt: string; labels: string[] }[]; total?: number; labelled?: number }>
   /** The release searches' queries. */
   releaseQueries?: string[]
+  /** Makes the releases' repo query fail. */
+  releasesFail?: boolean
   /** The repo the ticket's PR is in, when it isn't the issue's. */
   prRepo?: string
 }
@@ -106,6 +108,9 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
     if (argv.includes('pullRequests(headRefName: $h0')) {
       // The PR below a stacked one: still open.
       return ok({ s0: { pullRequests: { nodes: [{ number: 60, title: 'Bump deps', state: 'OPEN' }] } } })
+    }
+    if (argv.includes('defaultBranchRef') && fake.releasesFail) {
+      return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (argv.includes('defaultBranchRef')) {
       // One aliased part per repo, its owner and name as $o<i> and $r<i>.
@@ -900,8 +905,9 @@ test('releases: per repo, the PRs merged since the latest release or tag, groupe
   const links = (await ui.findAll({ type: 'Link' })).map(l => String(l.props.label))
   expect(links.some(l => l.includes('#60 Add CSV export'))).toBe(true)
   expect(links.some(l => l.includes('#59'))).toBe(false)
-  expect(releaseQueries.filter(q => !q.includes(' label:'))).toEqual(['repo:o/app is:pr is:merged base:main merged:>=2026-12-01', 'repo:o/lib is:pr is:merged base:main merged:>=2026-11-20'])
-  expect(releaseQueries).toContain('repo:o/app is:pr is:merged base:main merged:>=2026-12-01 label:"breaking","breaking-change"')
+  // From the release's own time, so a PR merged before it that day isn't counted.
+  expect(releaseQueries.filter(q => !q.includes(' label:'))).toEqual(['repo:o/app is:pr is:merged base:main merged:>2026-12-01T12:00:00Z', 'repo:o/lib is:pr is:merged base:main merged:>2026-11-20T08:00:00Z'])
+  expect(releaseQueries).toContain('repo:o/app is:pr is:merged base:main merged:>2026-12-01T12:00:00Z label:"breaking","breaking-change"')
   // The board's rows and row keys aren't drawn on the Releases tab.
   expect((await ui.findAll({ type: 'Button' })).some(b => b.key?.startsWith('row:'))).toBe(false)
   expect(await ui.find({ key: 'key-down' })).toBeUndefined()
@@ -989,6 +995,8 @@ test('releases: drafts and prereleases are skipped, and the highest version coun
         releases: [
           { tagName: 'v1.4.0', createdAt: '2026-12-20T00:00:00Z', isDraft: true },
           { tagName: 'v1.3.0-rc.1', createdAt: '2026-12-15T00:00:00Z', isPrerelease: true },
+          // A prerelease with a plain version number: left out for being a prerelease.
+          { tagName: 'v1.3.0', createdAt: '2026-12-14T00:00:00Z', isPrerelease: true },
           // A backport, released after v1.2.0 but below it.
           { tagName: 'v1.1.5', createdAt: '2026-12-10T00:00:00Z' },
           { tagName: 'v1.2.0', createdAt: '2026-12-01T12:00:00Z' },
@@ -1030,4 +1038,34 @@ test('release settings: a section can\'t take the Releases name, and a branch wi
   expect(parseSections('Releases=is:pr; Mine=author:@me')).toEqual([{ name: 'Mine', query: 'author:@me' }])
   expect(configFrom({ releaseBranch: 'release/1.x' }).releaseBranch).toBe('release/1.x')
   expect(configFrom({ releaseBranch: 'main repo:other/x' }).releaseBranch).toBe('')
+})
+
+test('releases: a Releases tab that fails to load shows none of the board\'s summaries', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], { releasesFail: true })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).toContain('PRs: ')
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain("Couldn't load this view")
+  expect(all).not.toContain('PRs: ')
+  expect(all).not.toContain('Independent review 2')
+  expect(all).not.toContain('Team board')
+  expect(all).toContain('Releases')
+  await ui.unmount()
+})
+
+test('releases: repos past the limit are said to be left out', { options: { ...BOARD_OPTIONS, repos: Array.from({ length: 23 }, (_, i) => `o/r${i}`).join(',') } }, async ($, on) => {
+  fakeGitHub(on, [], { releases: {} })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  expect((await texts(ui)).join('\n')).toContain('…and 3 more repos')
+  await ui.unmount()
 })

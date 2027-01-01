@@ -376,8 +376,8 @@ export async function fetchReleases(run: Run, cfg: Config, repos: readonly strin
 
   const asked = bases.filter(b => !('error' in b))
   const queryOf = (b: (typeof asked)[number]) => {
-    // The filter reads whole days: PRs merged earlier on the release's day are dropped below.
-    const merged = b.since ? ` merged:>=${b.since.date.slice(0, 10)}` : ''
+    // The release's own time, so PRs merged earlier that day (in the release) aren't counted.
+    const merged = b.since ? ` merged:>${b.since.date}` : ''
 
     return `repo:${b.repo} is:pr is:merged base:${b.branch}${merged}`
   }
@@ -410,6 +410,10 @@ export async function fetchReleases(run: Run, cfg: Config, repos: readonly strin
       .map((n: Json) => ({ number: n.number, title: n.title, url: n.url, labels: (n.labels?.nodes ?? []).map((l: Json) => l.name) }))
     const isTruncated = (search.issueCount ?? 0) > RELEASE_PRS
     // Listed in full, the PRs themselves say the bump; cut short, the label counts do.
+    const majors = found?.data?.[`s${at + 1}`]?.issueCount
+    const minors = found?.data?.[`s${at + 2}`]?.issueCount
+    // A count that didn't come back can't say there's no bump: then suggest nothing.
+    const isCounted = typeof majors === 'number' && typeof minors === 'number'
     const bumps = isTruncated
       ? [
           ...((found?.data?.[`s${at + 1}`]?.issueCount ?? 0) > 0 ? [{ labels: cfg.majorLabels.slice(0, 1) }] : []),
@@ -425,7 +429,7 @@ export async function fetchReleases(run: Run, cfg: Config, repos: readonly strin
       groups: groupPrs(prs, cfg.releaseGroups),
       count: prs.length,
       isTruncated,
-      next: nextVersion(b.since?.tag, bumps, cfg.majorLabels, cfg.minorLabels),
+      next: isTruncated && !isCounted ? undefined : nextVersion(b.since?.tag, bumps, cfg.majorLabels, cfg.minorLabels),
     }
   })
 }
