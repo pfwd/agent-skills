@@ -179,6 +179,8 @@ export type Board = {
   isTruncated: boolean
   /** The release view's repos, on the Releases tab. */
   releases?: RepoRelease[]
+  /** Repos past the release view's limit, not shown. */
+  releasesOmitted?: number
   fetchedAt: number
 }
 

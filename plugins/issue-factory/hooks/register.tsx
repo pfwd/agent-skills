@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderInput } from 'claude-code'
 
 import type { Board, BoardFilter, BoardRow, JobLog, Ref, Snapshot, Target } from '../types'
-import { boardRepos, fetchBoard, fetchReleases, fetchSearch } from './board'
+import { boardRepos, fetchBoard, fetchReleases, fetchSearch, MAX_RELEASE_REPOS } from './board'
 import { fetchSnapshot, issueForPr, repoOfDir, targetFromDir } from './github'
 import type { Run } from './github'
 import { BOARD_SECTION, RELEASES_SECTION, boardCounts, configFrom, dirsIn, globPattern, mergeChecks, openQuestions, parseRef, RECENT_DAYS, stages, statusLine } from './model'
@@ -338,8 +338,9 @@ async function releasesBoard($: EngineInterface, filter: BoardFilter): Promise<B
   const repos = cfg.repos.length ? cfg.repos : await boardRepos(runner($), cfg, now)
   const shown = filter.repo ? repos.filter(r => r === filter.repo) : repos
   const releases = await fetchReleases(runner($), cfg, shown)
+  const omitted = Math.max(0, shown.length - MAX_RELEASE_REPOS)
 
-  return { title: RELEASES_SECTION, rows: [], repos, milestones: [], filter, isTruncated: false, releases, fetchedAt: now }
+  return { title: RELEASES_SECTION, rows: [], repos, milestones: [], filter, isTruncated: false, releases, releasesOmitted: omitted, fetchedAt: now }
 }
 
 /** The dashboard's tabs: the board's, when one is set, the search sections, then Releases. */
@@ -994,7 +995,9 @@ export const register: Register = (on, options) => {
           {board?.title || section}
           <Text dimColor>
             {' '}
-            · {rows.length} {rows.length === 1 ? 'item' : 'items'}
+            {isReleases
+              ? `· ${board?.releases?.length ?? 0} ${board?.releases?.length === 1 ? 'repo' : 'repos'}`
+              : `· ${rows.length} ${rows.length === 1 ? 'item' : 'items'}`}
             {status?.isLoading ? ' · loading…' : ''}
           </Text>
         </Text>
@@ -1057,7 +1060,8 @@ export const register: Register = (on, options) => {
 
         {isReleases ? (
           <Box flexDirection="column">
-            {(board?.releases ?? []).length === 0 && !status?.isLoading ? <Text dimColor>No repos to look at.</Text> : null}
+            {!isStale && (board?.releases ?? []).length === 0 && !status?.isLoading ? <Text dimColor>No repos to look at.</Text> : null}
+            {board?.releasesOmitted ? <Text dimColor>…and {board.releasesOmitted} more repos: pick one from Repo, or narrow the repos setting.</Text> : null}
             {(board?.releases ?? []).map(rel => (
               <Box flexDirection="column" marginTop={1}>
                 <Text weight="bold">
@@ -1099,7 +1103,7 @@ export const register: Register = (on, options) => {
         ) : null}
 
         {isReleases ? null : heading(`ITEMS${rows.length ? ` (${rows.length})` : ''}`)}
-        {rows.slice(0, 150).map(r => {
+        {(isReleases ? [] : rows.slice(0, 150)).map(r => {
           const name = `${short(r.repo)}#${r.number}${r.isPr ? ' PR' : ''}`
           const tail = `${r.stage}${r.milestone && filter.view !== 'milestone' ? ` · ${r.milestone}` : ''}`
           const isSelected = rowKey(r) === selected
@@ -1113,20 +1117,22 @@ export const register: Register = (on, options) => {
             </Button>
           )
         })}
-        {rows.length > 150 ? <Text dimColor>…and {rows.length - 150} more: narrow the filter.</Text> : null}
+        {!isReleases && rows.length > 150 ? <Text dimColor>…and {rows.length - 150} more: narrow the filter.</Text> : null}
         {board?.isTruncated ? <Text dimColor>More items matched than were fetched: narrow the filter.</Text> : null}
 
         <Box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="key-down" plain hotkey="j" label="down" onPress={() => moveSelection($, 1)} />
-          <Button key="key-up" plain hotkey="k" label="up" onPress={() => moveSelection($, -1)} />
-          <Button key="key-open" plain hotkey="o" label="open in browser" onPress={() => onRow(r => openInBrowser($, r.repo, r.number))} />
-          <Button key="key-branch" plain hotkey="c" label="copy branch" onPress={() => onRow(r => (r.branch ? copyText($, r.branch, 'the branch') : Promise.resolve($.ui.toast(`${r.repo}#${r.number} has no PR branch`))))} />
-          <Button key="key-url" plain hotkey="y" label="copy URL" onPress={() => onRow(r => copyText($, urlOf(r), 'the URL'))} />
+          {/* The row keys act on the list's rows, which the Releases tab doesn't have. */}
+          {isReleases ? null : <Button key="key-down" plain hotkey="j" label="down" onPress={() => moveSelection($, 1)} />}
+          {isReleases ? null : <Button key="key-up" plain hotkey="k" label="up" onPress={() => moveSelection($, -1)} />}
+          {isReleases ? null : <Button key="key-open" plain hotkey="o" label="open in browser" onPress={() => onRow(r => openInBrowser($, r.repo, r.number))} />}
+          {isReleases ? null : <Button key="key-branch" plain hotkey="c" label="copy branch" onPress={() => onRow(r => (r.branch ? copyText($, r.branch, 'the branch') : Promise.resolve($.ui.toast(`${r.repo}#${r.number} has no PR branch`))))} />}
+          {isReleases ? null : <Button key="key-url" plain hotkey="y" label="copy URL" onPress={() => onRow(r => copyText($, urlOf(r), 'the URL'))} />}
           <Button key="board-refresh" plain hotkey="r" label={status?.isLoading ? 'refreshing…' : 'refresh'} onPress={() => refreshBoard($)} />
-          <Button key="key-search" plain hotkey="s" label="search" onPress={() => $.ui.focus({ requestId: BOARD, key: 'search' }).then(() => undefined)} />
+          {isReleases ? null : <Button key="key-search" plain hotkey="s" label="search" onPress={() => $.ui.focus({ requestId: BOARD, key: 'search' }).then(() => undefined)} />}
         </Box>
         <Text dimColor>
-          Enter opens the selected row · {board ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
+          {isReleases ? '' : 'Enter opens the selected row · '}
+          {board ? `updated ${age < 1 ? 'just now' : `${age}m ago`}` : ''}
           {status?.error ? ` · ${clip(status.error, listCols - 30)}` : ''}
         </Text>
       </Box>

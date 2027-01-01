@@ -72,6 +72,13 @@ export function groupPrs<T extends { labels: string[] }>(prs: readonly T[], grou
  * The next version after `tag` (`v1.2.3` or `1.2.3`): a major bump for a major label, minor for a
  * minor label, otherwise a patch. Undefined for a tag that isn't a semantic version, or no PRs.
  */
+/** `v1.2.3` or `1.2.3` as its three numbers; undefined otherwise. */
+export function semver(tag: string): number[] | undefined {
+  const m = tag.match(/^v?(\d+)\.(\d+)\.(\d+)$/)
+
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : undefined
+}
+
 export function nextVersion(tag: string | undefined, prs: readonly { labels: string[] }[], major: readonly string[], minor: readonly string[]): string | undefined {
   const m = tag?.match(/^(v?)(\d+)\.(\d+)\.(\d+)$/)
   if (!m || !prs.length) return undefined
@@ -106,7 +113,8 @@ export function parseSections(setting: string): Section[] {
     const at = pair.indexOf('=')
     const name = at < 0 ? '' : pair.slice(0, at).trim()
     const query = at < 0 ? '' : pair.slice(at + 1).trim()
-    if (name && query && name !== BOARD_SECTION && !out.some(s => s.name === name)) out.push({ name, query })
+    // Board and Releases are the dashboard's own tabs.
+    if (name && query && name !== BOARD_SECTION && name !== RELEASES_SECTION && !out.some(s => s.name === name)) out.push({ name, query })
   }
 
   return out
@@ -168,7 +176,8 @@ export function configFrom(options: Readonly<Record<string, unknown>> | undefine
     boardNumber: boardNumber(options?.boardNumber),
     repos: list(str('repos', '')).filter(r => REPO.test(r)),
     sections: parseSections(str('sections', '')),
-    releaseBranch: str('releaseBranch', ''),
+    // A branch name, nothing more: it goes into a search, where a space would add a qualifier.
+    releaseBranch: /^[\w./-]+$/.test(str('releaseBranch', '')) ? str('releaseBranch', '') : '',
     releaseGroups: parseGroups(str('releaseGroups', '')),
     majorLabels: list(str('majorLabels', 'breaking,breaking-change')).map(l => l.toLowerCase()),
     minorLabels: list(str('minorLabels', 'feature,enhancement')).map(l => l.toLowerCase()),
