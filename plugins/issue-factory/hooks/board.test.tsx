@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { sortRows } from './board'
-import { boardCounts, boardQueries, currentMilestone, DEFAULT_SECTIONS, filterableMilestone, parseSections } from './model'
+import { boardCounts, boardQueries, configFrom, currentMilestone, DEFAULT_RELEASE_GROUPS, DEFAULT_SECTIONS, filterableMilestone, groupPrs, nextVersion, parseGroups, parseSections } from './model'
 import type { BoardRow } from '../types'
 
 const RUN = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } } as const
@@ -73,6 +73,14 @@ type FakeOptions = {
   checks?: unknown[]
   /** Makes `gh run view` fail. */
   logFails?: boolean
+  /** Each repo's latest release and tag, and the PRs merged since, for the Releases tab. */
+  releases?: Record<string, { releases?: { tagName: string; createdAt: string; isDraft?: boolean; isPrerelease?: boolean }[]; release?: { tagName: string; createdAt: string }; tag?: { name: string; date: string }; prs: { number: number; title: string; mergedAt: string; labels: string[] }[]; total?: number; labelled?: number }>
+  /** The release searches' queries. */
+  releaseQueries?: string[]
+  /** Makes the releases' repo query fail while on. */
+  releasesFail?: boolean | { isOn: boolean }
+  /** Holds the releases' repo query until it resolves. */
+  holdReleases?: Promise<void>
   /** The repo the ticket's PR is in, when it isn't the issue's. */
   prRepo?: string
 }
@@ -102,6 +110,42 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
     if (argv.includes('pullRequests(headRefName: $h0')) {
       // The PR below a stacked one: still open.
       return ok({ s0: { pullRequests: { nodes: [{ number: 60, title: 'Bump deps', state: 'OPEN' }] } } })
+    }
+    if (argv.includes('defaultBranchRef')) await fake.holdReleases
+    if (argv.includes('defaultBranchRef') && (fake.releasesFail === true || (typeof fake.releasesFail === 'object' && fake.releasesFail.isOn))) {
+      return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (argv.includes('defaultBranchRef')) {
+      // One aliased part per repo, its owner and name as $o<i> and $r<i>.
+      const data: Record<string, unknown> = {}
+      for (let i = 0; e.argv.some(a => a.startsWith(`o${i}=`)); i++) {
+        const get = (k: string) => e.argv.find(a => a.startsWith(`${k}${i}=`))!.split('=').slice(1).join('=')
+        const rel = fake.releases?.[`${get('o')}/${get('r')}`]
+        data[`r${i}`] = {
+          defaultBranchRef: { name: 'main' },
+          releases: { nodes: rel?.releases ?? (rel?.release ? [rel.release] : []) },
+          refs: { nodes: rel?.tag ? [{ name: rel.tag.name, target: { __typename: 'Commit', committedDate: rel.tag.date } }] : [] },
+        }
+      }
+
+      return ok(data)
+    }
+    if (argv.includes('query: $q0')) {
+      const data: Record<string, unknown> = {}
+      for (let i = 0; e.argv.some(a => a.startsWith(`q${i}=`)); i++) {
+        const q = e.argv.find(a => a.startsWith(`q${i}=`))!.slice(`q${i}=`.length)
+        fake.releaseQueries?.push(q)
+        const repo = q.match(/repo:(\S+)/)![1]!
+        const rel = fake.releases?.[repo]
+        const prs = rel?.prs ?? []
+        // A label count's search answers how many carry the label; the list's, the total.
+        data[`s${i}`] = {
+          issueCount: q.includes(' label:') ? (rel?.labelled ?? 0) : (rel?.total ?? prs.length),
+          nodes: prs.map(p => ({ number: p.number, title: p.title, url: `https://github.com/${repo}/pull/${p.number}`, mergedAt: p.mergedAt, labels: { nodes: p.labels.map(name => ({ name })) } })),
+        }
+      }
+
+      return ok(data)
     }
     if (argv.includes('search(type: ISSUE')) {
       fake.searches?.push(e.argv.find(a => a.startsWith('q='))!.slice(2))
@@ -367,7 +411,10 @@ test('a view that fails to load says it is showing the previous one', { options:
   const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   fail.isOn = true
   await ui.select({ key: 'view', value: 'all' })
-  expect((await texts(ui)).join('\n')).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  const shown = (await texts(ui)).join('\n')
+  expect(shown).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  // The age of the previous view still drawn.
+  expect(shown).toContain('updated just now')
   await ui.unmount()
 })
 
@@ -827,6 +874,92 @@ test('CI detail: a cancelled job has no log to show', async ($, on) => {
   await ticket.unmount()
 })
 
+const RELEASES = {
+  'o/app': {
+    release: { tagName: 'v1.2.0', createdAt: '2026-12-01T12:00:00Z' },
+    prs: [
+      { number: 60, title: 'Add CSV export', mergedAt: '2026-12-05T10:00:00Z', labels: ['enhancement'] },
+      { number: 61, title: 'Fix the export date', mergedAt: '2026-12-06T10:00:00Z', labels: ['bug'] },
+      { number: 62, title: 'Tidy the README', mergedAt: '2026-12-07T10:00:00Z', labels: [] },
+      // Merged the same day as the release, but before it: already released.
+      { number: 59, title: 'Before the release', mergedAt: '2026-12-01T09:00:00Z', labels: ['bug'] },
+    ],
+  },
+  'o/lib': { tag: { name: '2.4.1', date: '2026-11-20T08:00:00Z' }, prs: [{ number: 8, title: 'Drop the old API', mergedAt: '2026-11-25T10:00:00Z', labels: ['breaking'] }] },
+}
+
+test('releases: per repo, the PRs merged since the latest release or tag, grouped, with the next version', { options: BOARD_OPTIONS }, async ($, on) => {
+  const releaseQueries: string[] = []
+  fakeGitHub(on, [], { releases: RELEASES, releaseQueries })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  // The last tab, after the board and the sections.
+  expect(JSON.stringify(await ui.find({ key: 'tab:Releases' }))).toContain('"hotkey":"6"')
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('→ main · since v1.2.0 (2026-12-01) · 3 PRs')
+  expect(all).toContain(' · next v1.3.0')
+  expect(all).toContain('Features (1)')
+  expect(all).toContain('Fixes (1)')
+  expect(all).toContain('Other (1)')
+  // A repo with a tag and no release compares against the tag; a breaking label is a major bump.
+  expect(all).toContain('since 2.4.1 (2026-11-20, a tag) · 1 PR')
+  expect(all).toContain(' · next 3.0.0')
+  const links = (await ui.findAll({ type: 'Link' })).map(l => String(l.props.label))
+  expect(links.some(l => l.includes('#60 Add CSV export'))).toBe(true)
+  expect(links.some(l => l.includes('#59'))).toBe(false)
+  // From the release's own time, so a PR merged before it that day isn't counted.
+  expect(releaseQueries.filter(q => !q.includes(' label:'))).toEqual(['repo:o/app is:pr is:merged base:main merged:>2026-12-01T12:00:00Z', 'repo:o/lib is:pr is:merged base:main merged:>2026-11-20T08:00:00Z'])
+  expect(releaseQueries).toContain('repo:o/app is:pr is:merged base:main merged:>2026-12-01T12:00:00Z label:"breaking","breaking-change"')
+  // The board's rows and row keys aren't drawn on the Releases tab.
+  expect((await ui.findAll({ type: 'Button' })).some(b => b.key?.startsWith('row:'))).toBe(false)
+  expect(await ui.find({ key: 'key-down' })).toBeUndefined()
+  expect(all).toContain('Releases · 2 repos')
+  // The board's own controls and keys aren't drawn for releases.
+  expect(await ui.find({ key: 'search' })).toBeUndefined()
+  expect(await ui.find({ key: 'view' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('releases: a repo with no release or tag, and the branch setting', { options: { ...BOARD_OPTIONS, releaseBranch: 'develop' } }, async ($, on) => {
+  const releaseQueries: string[] = []
+  fakeGitHub(on, [], { releases: { 'o/app': { prs: [{ number: 1, title: 'First', mergedAt: '2026-10-01T10:00:00Z', labels: [] }] } }, releaseQueries })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('o/app')
+  expect(all).toContain('→ develop · no release or tag yet · 1 PR')
+  expect(all).not.toContain('next')
+  expect(releaseQueries[0]).toBe('repo:o/app is:pr is:merged base:develop')
+  await ui.unmount()
+})
+
+test('release groups and next versions', () => {
+  expect(parseGroups('')).toEqual(DEFAULT_RELEASE_GROUPS)
+  expect(parseGroups('New=Feature, enhancement; Bugs=bug; Empty=; =x; New=again')).toEqual([
+    { name: 'New', labels: ['feature', 'enhancement'] },
+    { name: 'Bugs', labels: ['bug'] },
+  ])
+  const prs = [{ labels: ['Bug', 'enhancement'] }, { labels: [] }]
+  // A PR goes in the first group it matches.
+  expect(groupPrs(prs, DEFAULT_RELEASE_GROUPS).map(g => [g.name, g.prs.length])).toEqual([['Features', 1], ['Other', 1]])
+  const major = ['breaking']
+  const minor = ['feature', 'enhancement']
+  expect(nextVersion('v1.2.3', [{ labels: ['bug'] }], major, minor)).toBe('v1.2.4')
+  expect(nextVersion('1.2.3', [{ labels: ['Enhancement'] }], major, minor)).toBe('1.3.0')
+  expect(nextVersion('v1.2.3', [{ labels: ['breaking'] }, { labels: ['feature'] }], major, minor)).toBe('v2.0.0')
+  expect(nextVersion('release-7', [{ labels: [] }], major, minor)).toBeUndefined()
+  expect(nextVersion('v1.0.0', [], major, minor)).toBeUndefined()
+  expect(nextVersion(undefined, [{ labels: [] }], major, minor)).toBeUndefined()
+})
+
 test('CI detail: a PR in another repo has its logs fetched from that repo', async ($, on) => {
   const commands: string[] = []
   fakeGitHub(on, [], { checks: CHECKS, commands, prRepo: 'o/api' })
@@ -859,4 +992,133 @@ test('the dashboard rows\' queries leave out the per-check detail the ticket ask
   expect(search).not.toContain('startedAt')
   await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
   expect(sent.find(q => q.includes('issue(number: $n)'))).toContain('databaseId')
+})
+
+test('releases: drafts and prereleases are skipped, and the highest version counts, not the newest', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], {
+    releases: {
+      'o/app': {
+        releases: [
+          { tagName: 'v1.4.0', createdAt: '2026-12-20T00:00:00Z', isDraft: true },
+          { tagName: 'v1.3.0-rc.1', createdAt: '2026-12-15T00:00:00Z', isPrerelease: true },
+          // A prerelease with a plain version number: left out for being a prerelease.
+          { tagName: 'v1.3.0', createdAt: '2026-12-14T00:00:00Z', isPrerelease: true },
+          // A backport, released after v1.2.0 but below it.
+          { tagName: 'v1.1.5', createdAt: '2026-12-10T00:00:00Z' },
+          { tagName: 'v1.2.0', createdAt: '2026-12-01T12:00:00Z' },
+        ],
+        prs: [{ number: 60, title: 'A fix', mergedAt: '2026-12-05T10:00:00Z', labels: ['bug'] }],
+      },
+    },
+  })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('since v1.2.0 (2026-12-01)')
+  expect(all).toContain(' · next v1.2.1')
+  await ui.unmount()
+})
+
+test('releases: past the PRs listed, the label counts still set the bump', { options: BOARD_OPTIONS }, async ($, on) => {
+  // 80 merged since, of which some are breaking: only 1 is listed here, and it's a fix.
+  fakeGitHub(on, [], {
+    releases: { 'o/app': { release: { tagName: 'v2.0.0', createdAt: '2026-12-01T00:00:00Z' }, prs: [{ number: 9, title: 'A fix', mergedAt: '2026-12-02T00:00:00Z', labels: ['bug'] }], total: 80, labelled: 3 } },
+  })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain('1+ PR')
+  expect(all).toContain(' · next v3.0.0')
+  await ui.unmount()
+})
+
+test('release settings: a section can\'t take the Releases name, and a branch with spaces is ignored', () => {
+  expect(parseSections('Releases=is:pr; Mine=author:@me')).toEqual([{ name: 'Mine', query: 'author:@me' }])
+  expect(configFrom({ releaseBranch: 'release/1.x' }).releaseBranch).toBe('release/1.x')
+  expect(configFrom({ releaseBranch: 'main repo:other/x' }).releaseBranch).toBe('')
+})
+
+test('releases: a Releases tab that fails to load shows none of the board\'s summaries', { options: BOARD_OPTIONS }, async ($, on) => {
+  fakeGitHub(on, [], { releasesFail: true })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  expect((await texts(ui)).join('\n')).toContain('PRs: ')
+  await ui.press({ key: 'tab:Releases' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain("Couldn't load the releases (HTTP 502).")
+  expect(all).not.toContain('showing the previous one')
+  expect(all).not.toContain('0 repos')
+  expect(all).not.toContain('updated just now')
+  expect(all).not.toContain('PRs: ')
+  expect(all).not.toContain('Independent review 2')
+  expect(all).not.toContain('Team board')
+  expect(all).toContain('Releases')
+  await ui.unmount()
+})
+
+test('releases: repos past the limit are said to be left out', { options: { ...BOARD_OPTIONS, repos: Array.from({ length: 23 }, (_, i) => `o/r${i}`).join(',') } }, async ($, on) => {
+  fakeGitHub(on, [], { releases: {} })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  expect((await texts(ui)).join('\n')).toContain('…and 3 more repos')
+  await ui.unmount()
+})
+
+test('releases: while it loads over a list tab it says so, and titles use the full width', { options: BOARD_OPTIONS }, async ($, on) => {
+  let release = () => {}
+  const holdReleases = new Promise<void>(r => (release = r))
+  const long = 'A'.repeat(110)
+  fakeGitHub(on, [], { holdReleases, releases: { 'o/app': { release: { tagName: 'v1.0.0', createdAt: '2026-12-01T00:00:00Z' }, prs: [{ number: 5, title: long, mergedAt: '2026-12-02T00:00:00Z', labels: [] }] } } })
+  mock.store(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...WIDE, surface: 'terminal' })
+  const pressing = ui.press({ key: 'tab:Releases' })
+  await clock.settle()
+  const loading = (await texts(ui)).join('\n')
+  expect(loading).toContain('Loading the releases…')
+  expect(loading).not.toContain('showing the previous one')
+  // No age either: nothing of the list tab's board is drawn here.
+  expect(loading).not.toContain('updated ')
+  release()
+  await pressing
+  // 160 columns, no ticket side: a title is cut near the full width, not half of it.
+  const label = (await ui.findAll({ type: 'Link' })).map(l => String(l.props.label)).find(l => l.includes('#5 '))!
+  expect(label.length).toBeGreaterThan(100)
+  await ui.unmount()
+})
+
+test('releases: another repo picked that fails to load keeps the previous list, marked as such', { options: BOARD_OPTIONS }, async ($, on) => {
+  const releasesFail = { isOn: false }
+  fakeGitHub(on, [], { releasesFail, releases: RELEASES })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'board' })
+  const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
+  await ui.press({ key: 'tab:Releases' })
+  releasesFail.isOn = true
+  await ui.select({ key: 'repo', value: 'o/app' })
+  const all = (await texts(ui)).join('\n')
+  expect(all).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  expect(all).toContain('· 2 repos')
+  // The previous list's own age, as on the other tabs.
+  expect(all).toContain('updated just now')
+  await ui.unmount()
 })

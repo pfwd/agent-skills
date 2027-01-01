@@ -36,6 +36,7 @@ It needs the GitHub CLI signed in (`gh auth login`) with the `repo` scope, plus 
   - **All**: everything on the board, up to 200 items a view.
 
   The search box takes GitHub's project filter syntax (words, `label:bug`, `assignee:@me`). A PR that closes an issue on the board folds into that issue's row; one that closes no issue is a row of its own, and shows the PR's own ticket. The dashboard refreshes every five minutes while open.
+- **Releases**, the last tab (with `repos` or a board set): for each repo, the PRs merged into its release branch since its latest release (the highest published version, drafts and prereleases left out; or the highest tag, when it has no releases), grouped by label, with the next version suggested from the tag: a major bump for a `majorLabels` label, minor for a `minorLabels` one, otherwise a patch.
 - The dashboard's tabs: **Board** (when `boardOwner` and `boardNumber` are set), then the `sections` searches, by default **My PRs**, **Needs my review**, **Involved** and **Assigned**. A search reaches any repo the signed-in account can read, narrowed by `repos` when that's set.
 - At 120 columns and wider the dashboard draws the list and the selected row's ticket side by side; narrower, the ticket replaces the list, with ← Board.
 - Keys, while the pane holds the keyboard: `j` and `k` move the selection, Enter opens its ticket (beside the list when it's wide, in its place otherwise), `o` opens it in the browser, `c` copies its PR's branch, `y` copies its URL, `r` refreshes, `s` goes to the search box, and `1` to `9` switch tabs. The ticket pane has `o`, `c` and `y` too. None of them writes to GitHub.
@@ -56,6 +57,10 @@ Set them in `/config`. They're stored in settings under `pluginConfigs["issue-fa
 | `boardNumber` | empty | That board's number, as in its URL. |
 | `repos` | empty | Repos (`owner/name`, comma-separated) the dashboard offers and lists; empty, every repo on the board. |
 | `sections` | the four above | The dashboard's search tabs, as `Name=query` pairs separated by `;`, e.g. `Bugs=is:issue is:open label:bug`. |
+| `releaseBranch` | empty | The branch the Releases tab compares; empty, each repo's default branch. |
+| `releaseGroups` | Features, Fixes, Maintenance | Label groups for the Releases tab, as `Name=label,label` pairs separated by `;`. |
+| `majorLabels` | `breaking,breaking-change` | Labels that make the next version a major bump. |
+| `minorLabels` | `feature,enhancement` | Labels that make it a minor bump. |
 | `holdMarkers` | empty | Title markers, comma-separated, meaning the issue has decisions to settle before planning (for example `[Needs decision]`). |
 | `worktreeGlob` | empty | A glob, relative to the session's folder, matching the git worktrees feature work happens in (for example `worktrees/*`). Shows which one holds the branch and whether it's released; empty skips that stage. |
 

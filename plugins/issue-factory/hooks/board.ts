@@ -1,8 +1,8 @@
 // Reads a GitHub Projects board for the dashboard: its items, their PRs and the repos' milestones.
-import type { Board, BoardFilter, BoardRow, Milestone, Snapshot } from '../types'
+import type { Board, BoardFilter, BoardRow, Milestone, ReleasePr, RepoRelease, Snapshot } from '../types'
 import { graphql, PR_ROW_FIELDS, REF, single, toPr, toRef } from './github'
 import type { Run } from './github'
-import { boardQueries, boardRow, currentMilestone, filterableMilestone, REPO, STAGE_ORDER } from './model'
+import { boardQueries, boardRow, currentMilestone, filterableMilestone, groupPrs, nextVersion, REPO, semver, STAGE_ORDER } from './model'
 import type { Config, Section } from './model'
 
 type Json = any
@@ -75,7 +75,7 @@ let discovered: { key: string; repos: string[]; at: number } | undefined
 const DISCOVERY_MS = 30 * 60_000
 
 /** Every repo with an item on the board, when no `repos` setting names them. */
-async function boardRepos(run: Run, cfg: Config, now: number): Promise<string[]> {
+export async function boardRepos(run: Run, cfg: Config, now: number): Promise<string[]> {
   const key = `${cfg.boardOwner}/${cfg.boardNumber}`
   if (discovered && discovered.key === key && now - discovered.at < DISCOVERY_MS) return discovered.repos
   const found = new Set<string>()
@@ -330,4 +330,120 @@ export function sortRows(rows: readonly BoardRow[]): BoardRow[] {
       a.repo.localeCompare(b.repo) ||
       b.number - a.number,
   )
+}
+
+/** PRs fetched per repo for the release view. */
+const RELEASE_PRS = 50
+
+/**
+ * Each repo's unreleased work: the PRs merged into its release branch (the `releaseBranch`
+ * setting, or its default branch) since its latest release, or latest tag when it has none,
+ * grouped by label, with the next version suggested. Names go as variables.
+ */
+export async function fetchReleases(run: Run, cfg: Config, repos: readonly string[]): Promise<RepoRelease[]> {
+  const named = repos.filter(r => REPO.test(r)).slice(0, MAX_RELEASE_REPOS)
+  if (!named.length) return []
+  const split = (repo: string) => {
+    const [o = '', r = ''] = repo.split('/')
+
+    return { o, r }
+  }
+  const info = await aliased(
+    run,
+    named.length,
+    i => split(named[i]!),
+    i =>
+      `r${i}: repository(owner: $o${i}, name: $r${i}) { defaultBranchRef { name }
+        releases(first: 20, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { tagName createdAt isDraft isPrerelease } }
+        refs(refPrefix: "refs/tags/", first: 20, orderBy: { field: TAG_COMMIT_DATE, direction: DESC }) { nodes { name
+          target { __typename ... on Commit { committedDate } ... on Tag { target { ... on Commit { committedDate } } } } } } }`,
+  )
+  const bases = named.map((repo, i) => {
+    const node = info?.data?.[`r${i}`]
+    if (!node) return { repo, branch: cfg.releaseBranch, error: info?.errors?.[0]?.message ?? 'not found' }
+    // A draft (as release-drafter keeps for the next version) or a prerelease isn't a release.
+    const published: Json[] = (node.releases?.nodes ?? []).filter((r: Json) => r && !r.isDraft && !r.isPrerelease)
+    const tags = (node.refs?.nodes ?? [])
+      .map((t: Json) => ({ name: t?.name as string, date: (t?.target?.committedDate ?? t?.target?.target?.committedDate) as string | undefined }))
+      .filter((t: { name: string; date?: string }) => t.name && t.date)
+    // The highest version, not the newest: a backport released after it isn't where the branch stands.
+    const release = highest(published.map(r => ({ name: r.tagName as string, date: r.createdAt as string })))
+    const tag = highest(tags as { name: string; date: string }[])
+    const since = release ? { tag: release.name, date: release.date, isRelease: true } : tag ? { tag: tag.name, date: tag.date, isRelease: false } : undefined
+
+    return { repo, branch: cfg.releaseBranch || node.defaultBranchRef?.name || 'main', since }
+  })
+
+  const asked = bases.filter(b => !('error' in b))
+  const queryOf = (b: (typeof asked)[number]) => {
+    // The release's own time, so PRs merged earlier that day (in the release) aren't counted.
+    const merged = b.since ? ` merged:>${b.since.date}` : ''
+
+    return `repo:${b.repo} is:pr is:merged base:${b.branch}${merged}`
+  }
+  const labelled = (labels: readonly string[]) => (labels.length ? ` label:${labels.map(l => JSON.stringify(l)).join(',')}` : '')
+  // Three searches a repo: the PRs listed, and how many carry a major or a minor label, so a bump
+  // is seen even among PRs past the ones listed.
+  const found = await aliased(
+    run,
+    asked.length * 3,
+    i => {
+      const b = asked[Math.floor(i / 3)]!
+      const kind = i % 3
+
+      return { q: queryOf(b) + (kind === 1 ? labelled(cfg.majorLabels) : kind === 2 ? labelled(cfg.minorLabels) : '') }
+    },
+    i =>
+      i % 3 === 0
+        ? `s${i}: search(type: ISSUE, query: $q${i}, first: ${RELEASE_PRS}) { issueCount nodes { ... on PullRequest { number title url mergedAt labels(first: 10) { nodes { name } } } } }`
+        : `s${i}: search(type: ISSUE, query: $q${i}, first: 1) { issueCount }`,
+  )
+
+  return bases.map(b => {
+    if ('error' in b) return { repo: b.repo, branch: b.branch, groups: [], count: 0, isTruncated: false, error: b.error }
+    const at = asked.indexOf(b) * 3
+    const search = found?.data?.[`s${at}`]
+    if (!search) return { repo: b.repo, branch: b.branch, since: b.since, groups: [], count: 0, isTruncated: false, error: found?.errors?.[0]?.message ?? 'the search failed' }
+    const after = b.since ? Date.parse(b.since.date) : -Infinity
+    const prs: ReleasePr[] = (search.nodes ?? [])
+      .filter((n: Json) => n?.number && Date.parse(n.mergedAt) > after)
+      .map((n: Json) => ({ number: n.number, title: n.title, url: n.url, labels: (n.labels?.nodes ?? []).map((l: Json) => l.name) }))
+    const isTruncated = (search.issueCount ?? 0) > RELEASE_PRS
+    // Listed in full, the PRs themselves say the bump; cut short, the label counts do.
+    const majors = found?.data?.[`s${at + 1}`]?.issueCount
+    const minors = found?.data?.[`s${at + 2}`]?.issueCount
+    // A count that didn't come back can't say there's no bump: then suggest nothing.
+    const isCounted = typeof majors === 'number' && typeof minors === 'number'
+    const bumps = isTruncated
+      ? [
+          ...((found?.data?.[`s${at + 1}`]?.issueCount ?? 0) > 0 ? [{ labels: cfg.majorLabels.slice(0, 1) }] : []),
+          ...((found?.data?.[`s${at + 2}`]?.issueCount ?? 0) > 0 ? [{ labels: cfg.minorLabels.slice(0, 1) }] : []),
+          { labels: [] },
+        ]
+      : prs
+
+    return {
+      repo: b.repo,
+      branch: b.branch,
+      since: b.since,
+      groups: groupPrs(prs, cfg.releaseGroups),
+      count: prs.length,
+      isTruncated,
+      next: isTruncated && !isCounted ? undefined : nextVersion(b.since?.tag, bumps, cfg.majorLabels, cfg.minorLabels),
+    }
+  })
+}
+
+/** Repos the release view looks at, at most. */
+export const MAX_RELEASE_REPOS = 20
+
+/** The one with the highest semantic version; with none that parse, the first (the newest). */
+function highest<T extends { name: string }>(items: readonly T[]): T | undefined {
+  let best: { item: T; v: number[] } | undefined
+  for (const item of items) {
+    const v = semver(item.name)
+    if (v && (!best || v[0]! > best.v[0]! || (v[0] === best.v[0] && (v[1]! > best.v[1]! || (v[1] === best.v[1] && v[2]! > best.v[2]!))))) best = { item, v }
+  }
+
+  return best?.item ?? items[0]
 }
