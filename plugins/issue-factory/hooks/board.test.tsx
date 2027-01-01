@@ -411,7 +411,10 @@ test('a view that fails to load says it is showing the previous one', { options:
   const ui = await $.ui.mount({ ...BOARD, surface: 'terminal' })
   fail.isOn = true
   await ui.select({ key: 'view', value: 'all' })
-  expect((await texts(ui)).join('\n')).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  const shown = (await texts(ui)).join('\n')
+  expect(shown).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
+  // The age of the previous view still drawn.
+  expect(shown).toContain('updated just now')
   await ui.unmount()
 })
 
@@ -1091,6 +1094,8 @@ test('releases: while it loads over a list tab it says so, and titles use the fu
   const loading = (await texts(ui)).join('\n')
   expect(loading).toContain('Loading the releases…')
   expect(loading).not.toContain('showing the previous one')
+  // No age either: nothing of the list tab's board is drawn here.
+  expect(loading).not.toContain('updated ')
   release()
   await pressing
   // 160 columns, no ticket side: a title is cut near the full width, not half of it.
@@ -1113,5 +1118,7 @@ test('releases: another repo picked that fails to load keeps the previous list, 
   const all = (await texts(ui)).join('\n')
   expect(all).toContain("Couldn't load this view (HTTP 502): showing the previous one.")
   expect(all).toContain('· 2 repos')
+  // The previous list's own age, as on the other tabs.
+  expect(all).toContain('updated just now')
   await ui.unmount()
 })
