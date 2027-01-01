@@ -22,6 +22,21 @@ export type Ref = {
 
 export type Thread = { path: string; author: string; text: string }
 
+/** One check on a PR's head: a check run (GitHub Actions or another app) or a status. */
+export type Check = {
+  name: string
+  /** SUCCESS, FAILURE, PENDING, SKIPPED, NEUTRAL, CANCELLED, ERROR… */
+  state: string
+  /** How long it ran, in seconds, once it finished. */
+  seconds?: number
+  url?: string
+  /** A GitHub Actions job's id, whose failed log can be fetched. */
+  jobId?: number
+}
+
+/** A failed job's log, as the ticket shows it when expanded. */
+export type JobLog = { isOpen: boolean; isLoading?: boolean; text?: string; error?: string }
+
 export type PullRequest = {
   number: number
   title: string
@@ -41,6 +56,8 @@ export type PullRequest = {
   checks: string | null
   failing: string[]
   pending: string[]
+  /** Every check on the head, in GitHub's order. */
+  checkList: Check[]
   unresolved: Thread[]
   hasTesting: boolean
   closesIssue: boolean
@@ -156,6 +173,8 @@ declare module 'claude-code' {
       boardDetail: Shaped<string | null>
       /** The selected row, by key, for the dashboard's keys. */
       boardSelected: Shaped<string | null>
+      /** Failed jobs' logs, by `owner/name:jobId`. */
+      jobLogs: Shaped<Record<string, JobLog>>
     }
   }
 }

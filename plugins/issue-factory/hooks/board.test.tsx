@@ -67,8 +67,12 @@ type FakeOptions = {
   holdPr?: { gate?: Promise<void> }
   /** What each search section's query returns, and the queries asked. */
   searches?: string[]
-  /** Each command run through `gh` other than GraphQL (gh browse). */
+  /** Each command run through `gh` other than GraphQL (gh browse, gh run view). */
   commands?: string[]
+  /** The checks on the ticket's PR head, as GitHub's rollup lists them. */
+  checks?: unknown[]
+  /** Makes `gh run view` fail. */
+  logFails?: boolean
 }
 
 /** Stands in for `gh`: records each board query's filter text. */
@@ -107,6 +111,14 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
 
       return ok({ search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes } })
     }
+    if (argv.startsWith('gh run view')) {
+      fake.commands?.push(argv)
+      if (fake.logFails) return { value: { exitCode: 1, stdout: '', stderr: 'failed to get run log: log not found\n', isStdoutTruncated: false, isStderrTruncated: false } }
+      // --log-failed writes job, step and line, tab-separated.
+      const lines = Array.from({ length: 40 }, (_, i) => `test\tRun phpunit\tline ${i + 1}`)
+
+      return { value: { exitCode: 0, stdout: lines.join('\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (argv.startsWith('gh browse')) {
       fake.commands?.push(argv)
 
@@ -126,7 +138,11 @@ function fakeGitHub(on: On, queries: string[], fake: FakeOptions = {}) {
     if (argv.includes('issue(number: $n)')) {
       await fake.holdIssue
       if (fake.failIssue) return { value: { exitCode: 1, stdout: '', stderr: 'HTTP 401: Bad credentials', isStdoutTruncated: false, isStderrTruncated: false } }
-      const issue = ITEMS[0]!.content as Record<string, unknown>
+      const base = ITEMS[0]!.content as Record<string, unknown>
+      const rollup = fake.checks ? { state: 'FAILURE', contexts: { nodes: fake.checks } } : undefined
+      const issue = rollup
+        ? { ...base, closedByPullRequestsReferences: { nodes: [P(51, { isDraft: true, commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] } })] } }
+        : base
 
       return ok({ repository: { issue: { ...issue, labels: { nodes: [] }, assignees: { nodes: [] }, subIssues: { nodes: [] }, blocking: { nodes: [] } }, byBranch: { nodes: [] } } })
     }
@@ -735,4 +751,61 @@ test('sections parse from the setting', () => {
     { name: 'Bugs', query: 'is:issue label:bug' },
     { name: 'Mine', query: 'author:@me' },
   ])
+})
+
+const CHECKS = [
+  { __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2027-01-01T10:00:00Z', completedAt: '2027-01-01T10:00:42Z', detailsUrl: 'https://ci.example/lint', databaseId: 700, checkSuite: { app: { slug: 'github-actions' } } },
+  { __typename: 'CheckRun', name: 'phpunit', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2027-01-01T10:00:00Z', completedAt: '2027-01-01T10:02:05Z', detailsUrl: 'https://ci.example/phpunit', databaseId: 777, checkSuite: { app: { slug: 'github-actions' } } },
+  { __typename: 'CheckRun', name: 'e2e', status: 'IN_PROGRESS', conclusion: null, startedAt: '2027-01-01T10:00:00Z', completedAt: null, detailsUrl: 'https://ci.example/e2e', databaseId: 778, checkSuite: { app: { slug: 'github-actions' } } },
+  { __typename: 'StatusContext', context: 'external/deploy', state: 'FAILURE', targetUrl: 'https://deploy.example/1' },
+]
+
+test('CI detail: every check with its state, duration and run, and a failed job\'s log on demand', async ($, on) => {
+  const commands: string[] = []
+  fakeGitHub(on, [], { checks: CHECKS, commands })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  const all = (await texts(ticket)).join('\n')
+  expect(all).toContain('CI (4)')
+  expect(all).toContain('✓ lint success · 42s')
+  expect(all).toContain('✗ phpunit failure · 2m 5s')
+  expect(all).toContain('● e2e pending')
+  expect(all).toContain('✗ external/deploy failure')
+  expect((await ticket.findAll({ type: 'Link' })).map(l => l.props.href)).toContain('https://ci.example/phpunit')
+  // A log only for a failed Actions job: not for the passing one, the running one, or another CI's status.
+  expect(await ticket.find({ key: 'ci-log:777' })).toBeTruthy()
+  expect(await ticket.find({ key: 'ci-log:700' })).toBeUndefined()
+  expect(await ticket.find({ key: 'ci-log:778' })).toBeUndefined()
+  expect((await ticket.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('ci-log:'))).toHaveLength(1)
+
+  await ticket.press({ key: 'ci-log:777' })
+  expect(commands).toEqual(['gh run view --job 777 --log-failed -R o/app'])
+  const shown = (await texts(ticket)).join('\n')
+  // The last 30 lines, without the job and step columns.
+  expect(shown).toContain('line 40')
+  expect(shown).toContain('line 11')
+  expect(shown).not.toContain('line 10\n')
+  expect(shown).not.toContain('Run phpunit')
+  // Hidden and shown again: the log kept for that job isn't fetched a second time.
+  await ticket.press({ key: 'ci-log:777' })
+  expect((await texts(ticket)).join('\n')).not.toContain('line 40')
+  await ticket.press({ key: 'ci-log:777' })
+  expect((await texts(ticket)).join('\n')).toContain('line 40')
+  expect(commands).toHaveLength(1)
+  await ticket.unmount()
+})
+
+test('CI detail: a log that can\'t be fetched says why', async ($, on) => {
+  fakeGitHub(on, [], { checks: CHECKS, logFails: true })
+  mock.store(on)
+  mock.clock(on)
+  await $.session.start(SESSION)
+  await $.command.run({ ...RUN, command: 'factory', args: 'o/app#42' })
+  const ticket = await $.ui.mount({ ...TICKET, surface: 'terminal' })
+  await ticket.press({ key: 'ci-log:777' })
+  expect((await texts(ticket)).join('\n')).toContain("Couldn't fetch the log: failed to get run log: log not found")
+  await ticket.unmount()
 })

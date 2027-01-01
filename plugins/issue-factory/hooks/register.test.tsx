@@ -176,7 +176,7 @@ test('stages: a merged PR whose issue is still open needs follow-up', () => {
   const snap = {
     repo: 'o/app', number: 42, title: 'x', url: '', state: 'OPEN', body: BODY, labels: [], assignees: [],
     subIssues: [], blockedBy: [], blocking: [], mentioned: [], worktree: null, fetchedAt: 0,
-    pr: { number: 51, title: '', url: '', state: 'MERGED', isDraft: false, base: 'develop', head: '42-x', headSha: 'a', mergeable: 'UNKNOWN', mergeState: 'UNKNOWN', reviewDecision: null, checks: null, failing: [], pending: [], unresolved: [], hasTesting: true, closesIssue: true, above: [] },
+    pr: { number: 51, title: '', url: '', state: 'MERGED', isDraft: false, base: 'develop', head: '42-x', headSha: 'a', mergeable: 'UNKNOWN', mergeState: 'UNKNOWN', reviewDecision: null, checks: null, failing: [], pending: [], checkList: [], unresolved: [], hasTesting: true, closesIssue: true, above: [] },
   }
   const last = stages(snap).at(-1)
   expect(last?.state).toBe('current')
@@ -281,7 +281,7 @@ test('a reviewer subagent records its review when it reports, not when it starts
 const READY: Snapshot = {
   repo: 'o/app', number: 42, title: 'x', url: '', state: 'OPEN', body: BODY, labels: [], assignees: [],
   subIssues: [], blockedBy: [], blocking: [], mentioned: [], fetchedAt: 0, reviewedSha: 'h1',
-  pr: { number: 51, title: '', url: '', state: 'OPEN', isDraft: false, base: 'main', head: '42-x', headSha: 'h1', mergeable: 'MERGEABLE', mergeState: 'CLEAN', reviewDecision: 'APPROVED', checks: 'SUCCESS', failing: [], pending: [], unresolved: [], hasTesting: true, closesIssue: true, above: [] },
+  pr: { number: 51, title: '', url: '', state: 'OPEN', isDraft: false, base: 'main', head: '42-x', headSha: 'h1', mergeable: 'MERGEABLE', mergeState: 'CLEAN', reviewDecision: 'APPROVED', checks: 'SUCCESS', failing: [], pending: [], checkList: [], unresolved: [], hasTesting: true, closesIssue: true, above: [] },
 }
 const withPr = (pr: Partial<NonNullable<Snapshot['pr']>>, snap: Partial<Snapshot> = {}): Snapshot => ({ ...READY, ...snap, pr: { ...READY.pr!, ...pr } })
 

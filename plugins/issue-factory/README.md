@@ -4,6 +4,7 @@ A Claude Code pane that follows the GitHub issue you're working on and shows how
 
 - **Stage:** ticket ready (acceptance criteria, and no hold marker in the title), branch or worktree, tests and build, draft PR, independent review of the PR's head, marked ready, worktree released, merged, follow-up (issue closed, project status done). Each step is done, current, a warning or still to do, with a note such as "new commits since the last review" or "merged but the issue is still open".
 - **Merge:** a verdict and its checklist: out of draft, a passed independent review of the head, CI checks (naming the failing ones), no conflicts, up to date with the base, branch protection satisfied and any required approvals given, review threads resolved, a Testing section in the PR, the PR below merged when it's stacked, no open blocking issues.
+- **CI:** every check on the PR's head with its state, how long it ran and a link to its run. For a failed GitHub Actions job, **show log** fetches the last 30 lines of its failed steps (`gh run view --job <id> --log-failed`) into the ticket; a log is fetched once and kept for that job.
 - **Open questions:** a hold marker in the title (see Settings), missing acceptance criteria, items under an "Open questions" heading, unchecked `- [ ]` tasks, TBD and TODO lines, and unresolved PR review threads.
 - **Dependencies:** blocked by and blocking (GitHub's issue dependencies), parent and sub-issues, the PR stack below and above, and the issues a "Dependencies" section names, each with its state.
 

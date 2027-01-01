@@ -1,5 +1,5 @@
 // Reads an issue, its PR and the local checkout through `gh` and `git`.
-import type { PullRequest, Ref, Snapshot, Target, Thread } from '../types'
+import type { Check, PullRequest, Ref, Snapshot, Target, Thread } from '../types'
 import { dependencyRefs, repoFromRemote } from './model'
 import type { Config } from './model'
 
@@ -12,8 +12,8 @@ fragment P on PullRequest {
   closingIssuesReferences(first: 10) { nodes { number repository { nameWithOwner } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
     contexts(first: 60) { nodes { __typename
-      ... on CheckRun { name conclusion status }
-      ... on StatusContext { context state } } } } } } }
+      ... on CheckRun { name conclusion status startedAt completedAt detailsUrl databaseId checkSuite { app { slug } } }
+      ... on StatusContext { context state targetUrl } } } } } } }
   reviewThreads(first: 60) { nodes { isResolved path
     comments(first: 1) { nodes { body author { login } } } } }
 }`
@@ -100,9 +100,20 @@ export function toPr(p: Json, repo: string, issue: number): PullRequest {
   const contexts: Json[] = rollup?.contexts?.nodes ?? []
   const failing: string[] = []
   const pending: string[] = []
+  const checkList: Check[] = []
   for (const c of contexts) {
     const name = c.name ?? c.context
     const verdict = c.__typename === 'CheckRun' ? (c.status === 'COMPLETED' ? c.conclusion : 'PENDING') : c.state
+    const ran = c.startedAt && c.completedAt ? Math.round((Date.parse(c.completedAt) - Date.parse(c.startedAt)) / 1000) : undefined
+    // Only a GitHub Actions job has a log `gh run view --job` can fetch.
+    const isActions = c.__typename === 'CheckRun' && c.checkSuite?.app?.slug === 'github-actions' && typeof c.databaseId === 'number'
+    checkList.push({
+      name,
+      state: verdict ?? 'UNKNOWN',
+      seconds: Number.isFinite(ran) && ran! >= 0 ? ran : undefined,
+      url: c.detailsUrl ?? c.targetUrl ?? undefined,
+      jobId: isActions ? c.databaseId : undefined,
+    })
     if (['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(verdict)) failing.push(name)
     else if (['PENDING', 'EXPECTED', 'QUEUED', 'IN_PROGRESS', 'WAITING'].includes(verdict)) pending.push(name)
   }
@@ -130,6 +141,7 @@ export function toPr(p: Json, repo: string, issue: number): PullRequest {
     checks: rollup?.state ?? null,
     failing,
     pending,
+    checkList,
     unresolved,
     hasTesting: /^#{1,4}\s*Testing\b/im.test(body),
     closesIssue:
